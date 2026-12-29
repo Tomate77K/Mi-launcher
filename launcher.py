@@ -4,13 +4,14 @@ El autor publica sus instancias (.mrpack) y una lista (instances.json) en GitHub
 Al abrir el launcher, las instancias aparecen solas como cuadrados; quien lo use
 elige una y pulsa Jugar. Se descarga, se instala y se actualiza automáticamente.
 
-Requiere: pip install minecraft-launcher-lib PySide6
-Fuente opcional: pon un .ttf estilo Minecraft en una carpeta "fonts" junto a este archivo.
+Requiere: pip install -r requirements.txt
 """
 
 import base64
 import colorsys
 import copy
+import ctypes
+import errno
 import hashlib
 import json
 import os
@@ -26,42 +27,46 @@ import urllib.error
 import urllib.request
 import uuid
 import webbrowser
+import zipfile
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
-from PySide6.QtCore import (QEasingCurve, QObject, QParallelAnimationGroup, QPoint, QPropertyAnimation,
-                            QRectF, QSize, Qt, QTimer, QUrl, Signal)
+from PySide6.QtCore import (QEasingCurve, QLockFile, QObject, QParallelAnimationGroup, QPoint, QPropertyAnimation,
+                            QRectF, QSize, Qt, QUrl, Signal)
 from PySide6.QtGui import (QColor, QDesktopServices, QFont, QFontDatabase, QIcon, QImage,
                            QLinearGradient, QPainter, QPainterPath, QPen, QPixmap, QRadialGradient)
-from PySide6.QtWidgets import (QApplication, QColorDialog, QComboBox, QDialog, QDoubleSpinBox, QFileDialog, QFrame,
-                               QGraphicsDropShadowEffect, QHBoxLayout, QInputDialog, QLabel,
-                               QLineEdit, QListWidget, QListWidgetItem, QMenu, QMessageBox, QPlainTextEdit, QProgressBar,
-                               QPushButton, QRadioButton, QScrollArea, QSlider, QVBoxLayout,
+from PySide6.QtWidgets import (QApplication, QColorDialog, QDialog, QFileDialog, QFrame,
+                               QGraphicsDropShadowEffect, QHBoxLayout, QLabel,
+                               QLineEdit, QListWidget, QListWidgetItem, QMenu, QPlainTextEdit, QProgressBar,
+                               QPushButton, QScrollArea, QSlider, QVBoxLayout,
                                QWidget)
 
+import certifi
 import minecraft_launcher_lib as mll
+import requests
 
-try:
-    import certifi
-except ImportError:      # sin certifi se usan los certificados del sistema
-    certifi = None
+# Certificados que lleva el propio launcher: así funciona también en PCs donde faltan los del sistema
+SSL_CONTEXT = ssl.create_default_context(cafile=certifi.where())
 
-
-def make_ssl_context() -> ssl.SSLContext:
-    """Contexto https con los certificados que lleva el propio launcher (certifi).
-    Así funciona también en PCs sin Python instalado, donde faltan certificados."""
-    if certifi is not None:
-        return ssl.create_default_context(cafile=certifi.where())
-    return ssl.create_default_context()
+# minecraft-launcher-lib hace sus descargas sin límite de espera: si el servidor se queda callado,
+# la instalación se congelaría para siempre. Aquí se le pone uno a todas.
+_requests_original = requests.Session.request
 
 
-SSL_CONTEXT = make_ssl_context()
+def _request_with_timeout(self, *args, **kwargs):
+    if kwargs.get("timeout") is None:
+        kwargs["timeout"] = (15, 60)
+    return _requests_original(self, *args, **kwargs)
+
+
+requests.Session.request = _request_with_timeout
 
 BRAND_NAME = "TOMATE77K"
 LAUNCHER_NAME = BRAND_NAME
-LAUNCHER_VERSION = "1.14"
+LAUNCHER_VERSION = "1.15"
 
 # Actualizaciones del propio launcher: un archivo latest.json en el repositorio (ver README).
 UPDATE_URL = "https://raw.githubusercontent.com/Tomate77K/Mi-launcher/main/latest.json"
@@ -79,16 +84,16 @@ DOWNLOADS_DIR = APP_DIR / "downloads"   # descargas temporales
 LOGS_DIR = APP_DIR / "logs"             # latest.log = salida de la última partida
 CACHE_DIR = APP_DIR / "cache"           # iconos de instancias y skins
 CONFIG_FILE = APP_DIR / "config.json"
+UPDATE_ATTEMPT_FILE = APP_DIR / "update_attempt.json"   # cuántas veces se intentó cada actualización
 MANIFEST_CACHE = APP_DIR / "manifest_cache.json"
 
 # Login con Microsoft: el navegador redirige a este puerto local para entregarnos el código.
 # En Azure registra como Redirect URI:  http://localhost  (plataforma "Mobile and desktop applications")
 # Es público (no es una contraseña): tus amigos inician sesión con SU cuenta de Microsoft
-# y no necesitan crear nada en Azure. Si lo dejas vacío, el launcher pedirá un Client ID.
+# y no necesitan crear nada en Azure.
 DEFAULT_CLIENT_ID = "90b784fd-1450-4323-9950-3ee04a0a2829"
 
-LOGIN_PORT = 8765
-REDIRECT_URI = f"http://localhost:{LOGIN_PORT}"
+LOGIN_PORT = 8765             # si está ocupado se usa otro libre (Azure acepta cualquier puerto en localhost)
 LOGIN_TIMEOUT_S = 180
 
 DEFAULT_RAM_MB = 4096
@@ -102,9 +107,7 @@ DEFAULT_CONFIG = {
     "installed": {},            # id -> datos de la instancia instalada
     "ram": {},                  # id -> RAM elegida por el usuario (en MB)
     "last_instance": None,
-    "client_id": "",
     "account": None,
-    "shortcut_asked": False,    # ya se ofreció crear el acceso directo
     "theme": "#8b2fe0",         # color principal elegido en Personalización
     "theme_style": "vivid",     # vivid (neón), pastel o matte (mate)
 }
@@ -121,6 +124,13 @@ PRESETS = (
     ("Mate", "matte", (("Morado", "#7a5c99"), ("Pizarra", "#5b7a99"), ("Salvia", "#7a9a7e"),
                        ("Vino", "#8a4a5a"), ("Arena", "#a89480"), ("Grafito", "#6b6f7a"))),
 )
+
+
+def readable_on(rgb: tuple) -> str:
+    """Texto blanco u oscuro según cuál se lea bien sobre ese color."""
+    lin = [c / 255 / 12.92 if c / 255 <= 0.04045 else ((c / 255 + 0.055) / 1.055) ** 2.4 for c in rgb]
+    lum = 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2]
+    return "#ffffff" if 1.05 / (lum + 0.05) >= 3 else "#101014"
 
 
 def make_palette(hex_color: str, style: str = "vivid") -> dict:
@@ -150,11 +160,11 @@ def make_palette(hex_color: str, style: str = "vivid") -> dict:
     elif style == "matte":
         l, s_ = 0.46, min(max(sat, 0.06), 0.42)
         bg_bottom, bg_glow, li = col(0.24, s_), col(0.42, s_), col(0.70, s_)
-        btn_text = "#ffffff"
+        btn_text = ""
     else:
         l, s_ = min(max(light, 0.32), 0.62), sat    # evita acentos casi negros o casi blancos
         bg_bottom, bg_glow, li = col(0.30, sat), col(0.50, sat), col(0.72, sat)
-        btn_text = "#ffffff"
+        btn_text = ""
 
     accent = col(l, s_)
     dlg = col(0.08, s_ * 0.6)
@@ -167,11 +177,10 @@ def make_palette(hex_color: str, style: str = "vivid") -> dict:
         "TEXT": hx(col(0.95, s_ * 0.8)),
         "MUTED": hx(col(0.74, s_ * 0.5)),
         "SUB": hx(col(0.80, s_ * 0.7)),
-        "BTN_TEXT": btn_text,
+        "BTN_TEXT": btn_text or readable_on(accent),
         "AC": rgb(accent),
         "LI": rgb(li),
         "DK": rgb(col(0.06, s_ * 0.6)),
-        "DLG": hx(dlg),
         "MENU": hx(col(0.11, s_ * 0.6)),
         # No son textos de la hoja de estilo: los usan el fondo, el brillo y los diálogos
         "bg_bottom": bg_bottom,
@@ -185,8 +194,8 @@ def make_palette(hex_color: str, style: str = "vivid") -> dict:
 QSS = """
 QWidget { color: @TEXT@; font-size: 14px; }
 QLabel { background: transparent; }
-QLabel#title { font-weight: @BOLD@; }
-QLabel#head { font-size: 17px; font-weight: @BOLD@; }
+QLabel#title { font-weight: bold; }
+QLabel#head { font-size: 17px; font-weight: bold; }
 QLabel#muted { color: @MUTED@; font-size: 13px; }
 
 QFrame#card {
@@ -197,21 +206,14 @@ QFrame#card {
 
 QPushButton {
     background-color: @ACCENT@; color: @BTN_TEXT@; border: none; border-radius: 20px;
-    padding: 12px 28px; font-weight: @BOLD@; min-height: 20px;
+    padding: 12px 28px; font-weight: bold;
 }
 QPushButton:hover { background-color: @ACCENT_HOVER@; }
 QPushButton:pressed { background-color: @ACCENT_PRESSED@; }
 QPushButton:disabled { background-color: @ACCENT_DISABLED@; color: @DIS_TEXT@; }
-QPushButton[variant="ghost"] { background-color: rgba(255, 255, 255, 18); color: @TEXT@; padding: 12px 26px;
-    border: none; border-radius: 20px; }
-QPushButton[variant="ghost"]:checked { background-color: @ACCENT@; color: @BTN_TEXT@; }
-QPushButton[variant="ghost"]:hover { background-color: rgba(255, 255, 255, 36); }
-QPushButton[variant="ghost"]:disabled { background-color: rgba(255, 255, 255, 8); color: @DIS_TEXT@; }
 QPushButton#play { padding: 13px 38px; font-size: 16px; }
-QPushButton#gear { background-color: rgba(255, 255, 255, 22); border-radius: 25px; padding: 0; font-size: 30px; }
-QPushButton#gear:hover { background-color: @ACCENT@; }
-QPushButton#more { background-color: rgba(255, 255, 255, 18); border-radius: 17px; padding: 0; font-size: 22px; }
-QPushButton#more:hover { background-color: rgba(255, 255, 255, 40); }
+QPushButton#gear { font-size: 30px; }
+QPushButton#more { font-size: 22px; }
 QPushButton#avatar {
     background-color: rgba(255, 255, 255, 22); border: 1px solid rgba(@LI@, 80);
     border-radius: 20px; padding: 0;
@@ -231,7 +233,7 @@ QScrollArea > QWidget > QWidget { background: transparent; }
 QProgressBar { background-color: rgba(255, 255, 255, 24); border: none; border-radius: 4px; }
 QProgressBar::chunk { background-color: @ACCENT@; border-radius: 4px; }
 
-QLineEdit, QDoubleSpinBox {
+QLineEdit {
     background-color: rgba(255, 255, 255, 18); border: 1px solid rgba(@LI@, 70);
     border-radius: 16px; padding: 9px 14px; selection-background-color: @ACCENT@;
 }
@@ -239,37 +241,26 @@ QListWidget { background: transparent; border: none; outline: none; color: @TEXT
 QListWidget::item { border-radius: 18px; padding: 8px; margin: 3px; color: @TEXT@; }
 QListWidget::item:hover { background-color: rgba(255, 255, 255, 16); }
 QListWidget::item:selected { background-color: rgba(@AC@, 110); color: @TEXT@; }
-QComboBox {
-    background-color: rgba(255, 255, 255, 18); border: 1px solid rgba(@LI@, 70);
-    border-radius: 16px; padding: 9px 14px; color: @TEXT@;
-}
-QComboBox::drop-down { border: none; width: 28px; }
-QComboBox QAbstractItemView {
-    background-color: @MENU@; color: @TEXT@; border: 1px solid rgba(@LI@, 90);
-    border-radius: 12px; padding: 6px; outline: none; selection-background-color: @ACCENT@;
-    selection-color: @BTN_TEXT@;
-}
 QLabel#value {
     background-color: rgba(255, 255, 255, 18); border: 1px solid rgba(@LI@, 70);
-    border-radius: 16px; padding: 9px 14px; font-weight: @BOLD@;
+    border-radius: 16px; padding: 9px 14px; font-weight: bold;
 }
+QSlider { min-height: 26px; }
 QSlider::groove:horizontal { height: 8px; background: rgba(255, 255, 255, 30); border-radius: 4px; }
 QSlider::sub-page:horizontal { background: @ACCENT@; border-radius: 4px; }
 QSlider::handle:horizontal { width: 22px; height: 22px; margin: -8px 0; border-radius: 11px; background: #ffffff; }
 
 QDialog { background: transparent; }
-QMessageBox, QInputDialog { background-color: @DLG@; }
 QPlainTextEdit {
     background-color: #0a0612; border: 1px solid rgba(@LI@, 70); border-radius: 18px;
     padding: 10px; font-family: Consolas, "Courier New", monospace; font-size: 12px;
 }
-QRadioButton { spacing: 10px; padding: 4px 0; }
 
 QMenu { background-color: @MENU@; border: 1px solid rgba(@LI@, 90); border-radius: 20px; padding: 8px; }
 QMenu::item { padding: 10px 22px 10px 12px; margin: 1px 0; border-radius: 13px; }
 QMenu::icon { padding-left: 8px; }
 QMenu::separator { height: 1px; background: rgba(255, 255, 255, 28); margin: 6px 14px; }
-QMenu::item:selected { background-color: @ACCENT@; }
+QMenu::item:selected { background-color: @ACCENT@; color: @BTN_TEXT@; }
 QMenu::item:disabled { color: @DIS_TEXT@; }
 
 QToolTip {
@@ -287,39 +278,23 @@ QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
 QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: transparent; }
 """
 
-# Fuentes estilo Minecraft que se usan si están instaladas o en la carpeta "fonts"
-FONT_CANDIDATES = ("poppins", "monocraft", "minecraft", "minecraftia", "minecrafter")
-
-
-def build_qss(pixel_font: bool, pal: dict) -> str:
-    values = {k: v for k, v in pal.items() if isinstance(v, str)}
-    values["BOLD"] = "normal" if pixel_font else "bold"   # las fuentes pixeladas se ven mal en negrita
+def build_qss(pal: dict) -> str:
     qss = QSS
-    for key, val in values.items():
-        qss = qss.replace(f"@{key}@", val)
+    for key, val in pal.items():
+        if isinstance(val, str):
+            qss = qss.replace(f"@{key}@", val)
     return qss
 
 
 def resource_path(rel: str) -> Path:
-    base = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
-    return base / rel
+    return Path(__file__).resolve().parent / rel
 
 
-def load_fonts() -> tuple[str, bool]:
-    """Registra las fuentes de la carpeta fonts/ y devuelve (familia, es_pixelada)."""
-    fonts_dir = resource_path("fonts")
-    loaded: list[str] = []
-    if fonts_dir.is_dir():
-        for f in sorted(list(fonts_dir.glob("*.ttf")) + list(fonts_dir.glob("*.otf"))):
-            font_id = QFontDatabase.addApplicationFont(str(f))
-            if font_id != -1:
-                loaded += QFontDatabase.applicationFontFamilies(font_id)
-    available = loaded + list(QFontDatabase.families())
-    for cand in FONT_CANDIDATES:
-        for fam in available:
-            if fam.lower().startswith(cand):
-                return fam, cand != "poppins"      # solo las fuentes pixeladas llevan ajustes
-    return "", False
+def load_fonts() -> str:
+    """Registra las fuentes de la carpeta fonts/ y devuelve la familia Poppins ("" si no está)."""
+    for f in resource_path("fonts").glob("*.ttf"):
+        QFontDatabase.addApplicationFont(str(f))
+    return next((fam for fam in QFontDatabase.families() if fam.lower().startswith("poppins")), "")
 
 
 class Background(QWidget):
@@ -495,22 +470,121 @@ def migrate_legacy_dir() -> None:
             pass
 
 
+_CONFIG_LOCK = threading.RLock()
+
+
 def load_config() -> dict:
-    loaded: dict = {}
+    loaded = {}
     if CONFIG_FILE.exists():
         try:
             loaded = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
-        except json.JSONDecodeError:
+            if not isinstance(loaded, dict):
+                raise ValueError("config.json no es válido")
+        except (OSError, ValueError):       # dañado: se aparta una copia y se empieza de cero
             loaded = {}
+            try:
+                shutil.copyfile(CONFIG_FILE, CONFIG_FILE.with_suffix(".danado.json"))
+            except OSError:
+                pass
     cfg = {**copy.deepcopy(DEFAULT_CONFIG), **loaded}
-    cfg.pop("mode", None)          # versiones anteriores tenían modo offline (ya no existe)
-    cfg.pop("username", None)
+    for key in ("installed", "ram"):
+        if not isinstance(cfg[key], dict):
+            cfg[key] = {}
+    for old in ("mode", "username", "shortcut_asked", "client_id"):      # opciones de versiones anteriores
+        cfg.pop(old, None)
     return cfg
 
 
+def write_atomic(path: Path, text: str) -> None:
+    """Escribe en un archivo temporal y lo cambia de golpe: si el PC se apaga a mitad,
+    queda el archivo anterior entero y no uno cortado."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    for attempt in range(5):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:             # el antivirus lo tiene abierto un instante
+            if attempt == 4:
+                raise
+            time.sleep(0.1)
+
+
 def save_config(cfg: dict) -> None:
-    APP_DIR.mkdir(parents=True, exist_ok=True)
-    CONFIG_FILE.write_text(json.dumps(cfg, indent=2, ensure_ascii=False), encoding="utf-8")
+    with _CONFIG_LOCK:
+        write_atomic(CONFIG_FILE, json.dumps(cfg, indent=2, ensure_ascii=False))
+
+
+def total_ram_mb() -> int:
+    """RAM física del PC en MB (0 si no se puede saber)."""
+    try:
+        if sys.platform.startswith("win"):
+            class MemoryStatus(ctypes.Structure):
+                _fields_ = ([("length", ctypes.c_ulong), ("load", ctypes.c_ulong)]
+                            + [(n, ctypes.c_ulonglong) for n in ("total", "avail", "tpage", "apage",
+                                                                 "tvirt", "avirt", "aext")])
+            st = MemoryStatus()
+            st.length = ctypes.sizeof(st)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):
+                return int(st.total // (1024 * 1024))
+            return 0
+        return int(os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") // (1024 * 1024))
+    except Exception:
+        return 0
+
+
+def max_ram_mb() -> int:
+    """Lo máximo que se le puede dar al juego dejando unos 2 GB para Windows (entre 2 y 32 GB)."""
+    total = total_ram_mb()
+    if not total:
+        return 32 * 1024
+    return max(2, min(32, round(total / 1024) - 2)) * 1024
+
+
+class LoginCancelled(Exception):
+    pass
+
+
+class McApiError(RuntimeError):
+    def __init__(self, code: int, detail: str = ""):
+        super().__init__(f"Minecraft respondió {code}. {detail}".strip())
+        self.code = code
+
+
+def explain(e: Exception) -> str:
+    """Mensaje que pueda entender quien usa el launcher, en vez del nombre técnico del error."""
+    ex = mll.exceptions
+    if isinstance(e, ex.InvalidRefreshToken):
+        return "Tu sesión de Microsoft caducó. Toca tu avatar, cierra sesión e inicia de nuevo."
+    if isinstance(e, ex.AccountNotOwnMinecraft):
+        return "Esa cuenta de Microsoft no tiene Minecraft: Java Edition (o aún no eligió su nombre de jugador)."
+    if isinstance(e, ex.AzureAppNotPermitted):
+        return "Los servidores de Minecraft no aceptaron el inicio de sesión. Espera unos minutos y prueba otra vez."
+    if isinstance(e, ex.InvalidChecksum):
+        return "Un archivo se descargó dañado. Vuelve a intentarlo."
+    if isinstance(e, McApiError) and e.code == 429:
+        return "Demasiados intentos seguidos. Espera un minuto y prueba otra vez."
+    if isinstance(e, urllib.error.HTTPError):
+        return f"El servidor respondió con el error {e.code}. Prueba más tarde."
+    if isinstance(e, (urllib.error.URLError, requests.ConnectionError, requests.Timeout, TimeoutError)):
+        return "No se pudo conectar. Revisa tu internet y vuelve a intentarlo."
+    if isinstance(e, OSError) and (e.errno == errno.ENOSPC or getattr(e, "winerror", 0) == 112):
+        return "No queda espacio en el disco."
+    if isinstance(e, zipfile.BadZipFile):
+        return "El modpack se descargó incompleto. Vuelve a intentarlo."
+    if type(e) is RuntimeError or isinstance(e, McApiError):
+        return str(e)
+    return f"{type(e).__name__}: {e}"
+
+
+def token_expiry(token: str) -> float:
+    """Momento en que caduca un token de Minecraft (0 si no se puede leer)."""
+    try:
+        part = token.split(".")[1]
+        return float(json.loads(base64.urlsafe_b64decode(part + "=" * (-len(part) % 4)))["exp"])
+    except Exception:
+        return 0.0
 
 
 def slugify(name: str) -> str:
@@ -524,7 +598,9 @@ def icon_path(iid: str) -> Path:
 def parse_manifest(data) -> list[dict]:
     """Valida instances.json y devuelve solo las entradas correctas."""
     entries = []
-    items = data.get("instances", []) if isinstance(data, dict) else []
+    items = data.get("instances") if isinstance(data, dict) else None
+    if not isinstance(items, list):
+        items = []
     for item in items:
         if not isinstance(item, dict):
             continue
@@ -532,15 +608,18 @@ def parse_manifest(data) -> list[dict]:
         if not item.get("id") or not item.get("name") or not url.startswith("https://"):
             continue
         icon_url = str(item.get("icon_url", ""))
+        try:
+            ram_mb = int(item.get("ram_mb", DEFAULT_RAM_MB))
+        except (TypeError, ValueError):
+            ram_mb = DEFAULT_RAM_MB
         entries.append({
             "id": slugify(item["id"]),            # se usa como nombre de carpeta
             "name": str(item["name"]),
-            "summary": str(item.get("summary", "")),
             "version": str(item.get("version", "1")),
             "mrpack_url": url,
             "icon_url": icon_url if icon_url.startswith("https://") else "",
             "sha256": str(item.get("sha256", "")).lower(),
-            "ram_mb": int(item.get("ram_mb", DEFAULT_RAM_MB)),
+            "ram_mb": ram_mb,
         })
     return entries
 
@@ -602,13 +681,18 @@ def lib_dedupe(acc_id: str) -> None:
 
 
 def lib_add(acc_id: str, png: bytes, name: str, variant: str) -> bool:
-    """Guarda una skin en la biblioteca (si ya estaba, no se duplica). Devuelve True si era nueva."""
+    """Guarda una skin en la biblioteca (si ya estaba, no se duplica). Devuelve True si algo cambió."""
     sha = pixel_key(png)
     with _LIB_LOCK:
         items = lib_load(acc_id)
         for e in items:
             try:
                 if e["sha"] == sha or pixel_key((lib_dir(acc_id) / e["file"]).read_bytes()) == sha:
+                    if e.get("variant") != variant:       # misma skin, otro modelo de brazos
+                        e["variant"] = variant
+                        write_atomic(lib_dir(acc_id) / "index.json",
+                                     json.dumps(items, ensure_ascii=False, indent=1))
+                        return True
                     return False
             except OSError:
                 continue
@@ -617,7 +701,7 @@ def lib_add(acc_id: str, png: bytes, name: str, variant: str) -> bool:
         fname = f"{sha[:16]}.png"
         (folder / fname).write_bytes(png)
         items.append({"sha": sha, "name": (name or "Skin")[:40], "variant": variant, "file": fname})
-        (folder / "index.json").write_text(json.dumps(items, ensure_ascii=False, indent=1), encoding="utf-8")
+        write_atomic(folder / "index.json", json.dumps(items, ensure_ascii=False, indent=1))
         return True
 
 
@@ -631,7 +715,7 @@ def lib_remove(acc_id: str, sha: str) -> None:
                     (lib_dir(acc_id) / e["file"]).unlink()
                 except OSError:
                     pass
-        (lib_dir(acc_id) / "index.json").write_text(json.dumps(keep, ensure_ascii=False, indent=1), encoding="utf-8")
+        write_atomic(lib_dir(acc_id) / "index.json", json.dumps(keep, ensure_ascii=False, indent=1))
 
 
 MC_API = "https://api.minecraftservices.com"
@@ -653,7 +737,7 @@ def mc_api(method: str, path: str, token: str, body: bytes | None = None,
             detail = json.loads(e.read().decode("utf-8")).get("errorMessage", "")
         except Exception:
             pass
-        raise RuntimeError(f"Minecraft respondió {e.code}. {detail}".strip()) from e
+        raise McApiError(e.code, detail) from e
     try:
         return json.loads(raw)
     except json.JSONDecodeError:
@@ -724,10 +808,90 @@ def download_file(url: str, dest: Path, cb: dict, sha256: str = "") -> None:
             done += len(chunk)
             if total:
                 cb["setProgress"](done)
+    if total and done != total:
+        dest.unlink(missing_ok=True)
+        raise RuntimeError("La descarga se cortó antes de terminar. Vuelve a intentarlo.")
     if sha256 and digest.hexdigest() != sha256:
         dest.unlink(missing_ok=True)
         raise RuntimeError("La descarga no coincide con el sha256 del catálogo (archivo corrupto o cambiado).")
 
+
+def file_sha1(path: Path) -> str:
+    digest = hashlib.sha1()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def fetch_mods(mrpack: Path, game_dir: Path, cb: dict, reuse_dir: Path | None = None) -> None:
+    """Descarga los mods del modpack, varios a la vez, y comprueba cada uno.
+
+    minecraft-launcher-lib los baja de uno en uno y, si el servidor falla, sigue como si nada
+    (la instancia queda «instalada» sin ese mod). Aquí se reintenta y, si alguno no se puede bajar,
+    se avisa. Después la librería ve que ya están y no los vuelve a descargar.
+    reuse_dir: mods de la versión anterior; los que no cambiaron se copian en vez de descargarse."""
+    with zipfile.ZipFile(mrpack) as zf:
+        index = json.loads(zf.read("modrinth.index.json"))
+    root = game_dir.resolve()
+    jobs = []
+    for f in index.get("files", []):
+        if f.get("env", {}).get("client", "required") != "required":
+            continue
+        dest = (root / f["path"]).resolve()
+        if root not in dest.parents:
+            raise RuntimeError(f"El modpack intenta escribir fuera de su carpeta: {f['path']}")
+        jobs.append((dest, f["hashes"]["sha1"].lower(), f["downloads"]))
+
+    def fetch(dest: Path, sha1: str, urls: list) -> None:
+        if dest.exists() and file_sha1(dest) == sha1:
+            return
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        old = reuse_dir / dest.name if reuse_dir else None
+        if old and old.is_file() and file_sha1(old) == sha1:
+            shutil.copyfile(old, dest)
+            return
+        part = dest.with_name(dest.name + ".part")
+        error: Exception = RuntimeError("sin enlaces de descarga")
+        for attempt in range(3):
+            for url in urls:
+                try:
+                    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+                    with urllib.request.urlopen(req, timeout=30, context=SSL_CONTEXT) as resp, open(part, "wb") as out:
+                        shutil.copyfileobj(resp, out, 1024 * 256)
+                    if file_sha1(part) != sha1:
+                        raise RuntimeError("llegó dañado")
+                    os.replace(part, dest)
+                    return
+                except OSError as e:
+                    if e.errno == errno.ENOSPC or getattr(e, "winerror", 0) == 112:
+                        raise
+                    error = e
+                except Exception as e:
+                    error = e
+            time.sleep(1.5 * (attempt + 1))
+        part.unlink(missing_ok=True)
+        raise error
+
+    cb["setStatus"](f"Descargando {len(jobs)} mods…")
+    cb["setMax"](len(jobs))
+    failed, last = [], None
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        futures = {pool.submit(fetch, *job): job[0].name for job in jobs}
+        for n, fut in enumerate(as_completed(futures), 1):
+            try:
+                fut.result()
+            except Exception as e:
+                failed.append(futures[fut])
+                last = e
+            cb["setProgress"](n)
+    if failed:
+        names = ", ".join(sorted(failed)[:5]) + ("…" if len(failed) > 5 else "")
+        raise RuntimeError(f"No se pudieron descargar {len(failed)} de {len(jobs)} mods ({names}).\n\n{explain(last)}")
+
+
+# Ajustes del jugador que un modpack suele traer y que no deben pisarse al actualizar
+PLAYER_FILES = ("options.txt", "optionsof.txt", "optionsshaders.txt")
 
 JAVA_RUNTIMES = ("java-runtime-delta", "java-runtime-gamma")     # Java 21 y Java 17 de Mojang
 
@@ -760,28 +924,21 @@ def parse_update(data) -> dict | None:
     """Valida latest.json. Solo se acepta un .exe alojado en tu cuenta de GitHub."""
     if not isinstance(data, dict):
         return None
-    url = str(data.get("url", ""))
     version = str(data.get("version", ""))
-    if not version or not url.startswith(UPDATE_URL_PREFIX):
-        return None
     installer = str(data.get("installer_url", ""))
+    if not version or not installer.startswith(UPDATE_URL_PREFIX):
+        return None
     return {
-        "version": version, "url": url, "sha256": str(data.get("sha256", "")).lower(),
-        # El instalador es lo que usan las versiones nuevas; url/sha256 quedan para las antiguas
-        "installer_url": installer if installer.startswith(UPDATE_URL_PREFIX) else "",
+        "version": version, "installer_url": installer,
         "installer_sha256": str(data.get("installer_sha256", "")).lower(),
     }
 
 
 def installed_with_installer() -> bool:
-    """True si el programa se instaló con TOMATE77K-setup.exe (junto al .exe está el desinstalador)."""
+    """True si es el programa compilado (Nuitka define __compiled__) y se instaló con
+    TOMATE77K-setup.exe (junto al .exe está el desinstalador)."""
     folders = {Path(__file__).resolve().parent, Path(sys.argv[0]).resolve().parent}
-    return is_frozen() and any((d / "unins000.exe").exists() for d in folders)
-
-
-def is_frozen() -> bool:
-    """True en el programa compilado (Nuitka marca __compiled__; PyInstaller marca sys.frozen)."""
-    return "__compiled__" in globals() or bool(getattr(sys, "frozen", False))
+    return "__compiled__" in globals() and any((d / "unins000.exe").exists() for d in folders)
 
 
 class PillButton(QPushButton):
@@ -894,7 +1051,7 @@ class RoundedDialog(FadeDialog):
 
     MARGIN = 22
     RADIUS = 28
-    surface = QColor(18, 10, 31, 245)       # los fija el tema
+    surface = QColor(18, 10, 31)       # los fija el tema
     edge = QColor(170, 100, 255, 80)
 
     def __init__(self, parent=None):
@@ -1030,12 +1187,13 @@ class RamDialog(RoundedDialog):
         row = QHBoxLayout()
         row.setSpacing(16)
         self.slider = QSlider(Qt.Orientation.Horizontal)
-        self.slider.setRange(2, 64)                   # en medios GB: 1 a 32 GB
+        top = max_ram_mb() / 1024
+        self.slider.setRange(2, int(top * 2))         # en medios GB: de 1 GB a lo que aguanta el PC
         self.value_lbl = QLabel()                     # muestra el valor elegido
         self.value_lbl.setObjectName("value")
         self.value_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.value_lbl.setFixedWidth(110)
-        gb = max(1.0, min(32.0, mb / 1024))
+        gb = max(1.0, min(top, mb / 1024))
         self.slider.setValue(int(round(gb * 2)))
         self.slider.valueChanged.connect(self._show_value)
         self._show_value(self.slider.value())
@@ -1043,7 +1201,7 @@ class RamDialog(RoundedDialog):
         row.addWidget(self.value_lbl)
 
         hint = QLabel("Para la mayoría de modpacks, entre 4 y 6 GB va bien. "
-                      "No uses casi toda la RAM de tu PC.")
+                      f"En este PC puedes usar hasta {top:g} GB.")
         hint.setObjectName("muted")
         hint.setWordWrap(True)
 
@@ -1152,7 +1310,7 @@ class ThemeDialog(RoundedDialog):
             chosen = hex_color.lower() == cfg.get("theme", "").lower() and style == cfg.get("theme_style")
             ring = "#ffffff" if chosen else "transparent"
             btn.setStyleSheet(f"QPushButton {{ background-color: {shade}; border: 3px solid {ring};"
-                              f" border-radius: 18px; padding: 0; }}")
+                              f" border-radius: 20px; padding: 0; }}")
 
     def _pick(self, hex_color: str, style: str):
         self.main.set_theme(hex_color, style)
@@ -1233,8 +1391,7 @@ class CapeDialog(RoundedDialog):
 
     def _load_worker(self):
         try:
-            token = self.main._refresh_account()["access_token"]
-            profile = mc_api("GET", "/minecraft/profile", token)
+            profile = self.main._mc_call("GET", "/minecraft/profile")
             paths: dict = {}
             for cape in profile.get("capes") or []:
                 try:
@@ -1246,7 +1403,7 @@ class CapeDialog(RoundedDialog):
                     pass              # sin imagen: se muestra solo el nombre
             self._emit(self.loaded, profile, paths, "")
         except Exception as e:
-            self._emit(self.loaded, None, {}, f"{type(e).__name__}: {e}")
+            self._emit(self.loaded, None, {}, explain(e))
 
     def _on_loaded(self, profile, paths: dict, error: str):
         if error or profile is None:
@@ -1291,15 +1448,14 @@ class CapeDialog(RoundedDialog):
 
     def _apply_worker(self, cape_id: str):
         try:
-            token = self.main._refresh_account()["access_token"]
             if cape_id:
-                mc_api("PUT", "/minecraft/profile/capes/active", token,
-                       json.dumps({"capeId": cape_id}).encode("utf-8"))
+                self.main._mc_call("PUT", "/minecraft/profile/capes/active",
+                                   json.dumps({"capeId": cape_id}).encode("utf-8"))
             else:
-                mc_api("DELETE", "/minecraft/profile/capes/active", token)
+                self.main._mc_call("DELETE", "/minecraft/profile/capes/active")
             self._emit(self.applied, "")
         except Exception as e:
-            self._emit(self.applied, f"{type(e).__name__}: {e}")
+            self._emit(self.applied, explain(e))
 
     def _on_applied(self, error: str):
         self.btn_apply.setEnabled(True)
@@ -1422,8 +1578,7 @@ class SkinsDialog(RoundedDialog):
     def _save_current_worker(self):
         """Guarda en la biblioteca la skin que la cuenta tiene puesta ahora (si aún no estaba)."""
         try:
-            token = self.main._refresh_account()["access_token"]
-            profile = mc_api("GET", "/minecraft/profile", token)
+            profile = self.main._mc_call("GET", "/minecraft/profile")
             skins = profile.get("skins") or []
             active = ([k for k in skins if str(k.get("state", "")).upper() == "ACTIVE"] or skins or [None])[0]
             if not active or not active.get("url"):
@@ -1437,9 +1592,10 @@ class SkinsDialog(RoundedDialog):
             pass
 
     def _fill(self):
+        before = self.grid.currentItem()
+        selected = before.data(Qt.ItemDataRole.UserRole)["sha"] if before else ""
         self.grid.clear()
         items = lib_load(self.acc_id)
-        current = (self.main.cfg.get("account") or {}).get("skin_url", "")
         for e in items:
             path = str(lib_dir(self.acc_id) / e["file"])
             pix = body_pixmap(path, 128, slim=e.get("variant") == "slim")
@@ -1448,8 +1604,8 @@ class SkinsDialog(RoundedDialog):
             if pix:
                 item.setIcon(QIcon(pix))
             self.grid.addItem(item)
-        if self.grid.count():
-            self.grid.setCurrentRow(0)
+        if items:                          # se conserva la que estaba elegida
+            self.grid.setCurrentRow(next((n for n, e in enumerate(items) if e["sha"] == selected), 0))
         self.btn_use.setEnabled(bool(items) and not self.main.busy)
         self.btn_del.setEnabled(bool(items))
 
@@ -1457,6 +1613,7 @@ class SkinsDialog(RoundedDialog):
         self._fill()
 
     def _on_busy(self, *_):
+        self.btn_use.setText("Aplicando…" if self.main.busy else "Usar")
         self.btn_new.setEnabled(not self.main.busy)
         self.btn_use.setEnabled(self.grid.count() > 0 and not self.main.busy)
 
@@ -1519,7 +1676,7 @@ class AccountDialog(RoundedDialog):
 
         self.btn_login = make_button("Iniciar sesión con Microsoft", ghost=True)
         self.btn_logout = make_button("Cerrar sesión", ghost=True)
-        self.btn_login.clicked.connect(self.main._login_microsoft)
+        self.btn_login.clicked.connect(self.main._login_or_cancel)
         self.btn_logout.clicked.connect(self.main._logout)
         acc_row = QHBoxLayout()
         acc_row.addWidget(self.btn_login)
@@ -1570,7 +1727,9 @@ class AccountDialog(RoundedDialog):
         self.btn_logout.setVisible(bool(acc))
         self.note.setVisible(not acc)
         self.look.setVisible(bool(acc))
-        self.btn_login.setEnabled(not busy)
+        waiting = self.main.login_waiting
+        self.btn_login.setText("Cancelar inicio de sesión" if waiting else "Iniciar sesión con Microsoft")
+        self.btn_login.setEnabled(waiting or not busy)
         self.btn_logout.setEnabled(not busy)
         self.btn_skin.setEnabled(not busy)
         self.btn_capes.setEnabled(not busy)
@@ -1646,7 +1805,9 @@ class MainWindow(Background):
         self.ids: list[str] = []              # instancias en el orden de la columna
         self.current: str | None = None       # instancia seleccionada
         self.installing: str | None = None    # instancia que se está descargando
-        self.game_running = False             # Minecraft abierto (no se actualiza el launcher)
+        self.login_waiting = False            # esperando a que se inicie sesión en el navegador
+        self.login_cancel = threading.Event()
+        self.account_lock = threading.Lock()  # solo una renovación de sesión a la vez
         self.tiles: dict[str, QPushButton] = {}
         self.busy = False
         self.log_lines: deque = deque(maxlen=5000)
@@ -1690,6 +1851,15 @@ class MainWindow(Background):
             self.setWindowOpacity(0.0)
             self._intro_anim = intro
             intro.start()
+
+    def closeEvent(self, event):
+        if self.installing and not confirm(
+                self, "Hay una instalación en curso",
+                "Si cierras ahora, la descarga se cancela y tendrás que empezarla de nuevo.",
+                yes="Cerrar igual", no="Seguir instalando"):
+            event.ignore()
+            return
+        super().closeEvent(event)
 
     # ------------------------------------------------------------------ UI
     def _build_ui(self):
@@ -1756,6 +1926,7 @@ class MainWindow(Background):
         bottom.setSpacing(14)
 
         self.btn_play = make_button("Jugar", name="play")
+        self.btn_play.setMinimumWidth(170)         # mismo ancho con «Instalar», «Jugar» o el %: así no se mueve
         self.btn_play.clicked.connect(self._play)
 
         self.btn_avatar = make_button("", name="avatar")
@@ -1807,14 +1978,23 @@ class MainWindow(Background):
 
     def _store_log(self, line: str):
         self.log_lines.append(line)
+        if line.startswith(f"[{LAUNCHER_NAME}]"):      # lo del launcher queda también en un archivo
+            try:
+                LOGS_DIR.mkdir(parents=True, exist_ok=True)
+                with open(LOGS_DIR / "launcher.log", "a", encoding="utf-8") as fh:
+                    fh.write(time.strftime("%Y-%m-%d %H:%M:%S ") + line + "\n")
+            except OSError:
+                pass
 
     def _show_error(self, title: str, message: str):
+        self.bus.log.emit(f"[{LAUNCHER_NAME}] {title}: {message}")
         show_message(self, title, message)
 
     def _apply_busy(self, busy: bool):
         self.busy = busy
         for w in (self.btn_play, self.act_refresh, self.act_uninstall):
             w.setEnabled(not busy)
+        self._update_play_label()
 
     def _make_callback(self) -> dict:
         """Callbacks de progreso. El instalador tiene varias etapas (cada setMax empieza una);
@@ -1853,6 +2033,9 @@ class MainWindow(Background):
             tile.set_progress(value / 100 if value >= 0 else self._base_progress(iid))
         if value < 0 or value >= 100:
             self.installing = None
+            self._update_play_label()
+        else:
+            self.btn_play.setText(f"{value} %")
 
     # ------------------------------------------------------------ tema
     def apply_theme(self, hex_color: str, style: str = "vivid"):
@@ -1863,7 +2046,7 @@ class MainWindow(Background):
         PillButton.accent = QColor(pal["ACCENT"])
         PillButton.text_color = QColor(pal["TEXT"])
         PillButton.on_accent = QColor(pal["BTN_TEXT"])
-        RoundedDialog.surface = QColor(*pal["dlg_rgb"], 245)
+        RoundedDialog.surface = QColor(*pal["dlg_rgb"])
         RoundedDialog.edge = QColor(*pal["li_rgb"], 80)
         for tile in getattr(self, "tiles", {}).values():
             tile.update()
@@ -1871,7 +2054,7 @@ class MainWindow(Background):
         self.bg_glow = pal["bg_glow"]
         self.title_glow.setColor(QColor(*pal["title_glow"], 210))
         self.lbl_title.setText(f'<span style="font-size:36px;">{BRAND_NAME}</span>')
-        QApplication.instance().setStyleSheet(build_qss(PIXEL_FONT, pal))
+        QApplication.instance().setStyleSheet(build_qss(pal))
         self.update()
 
     def set_theme(self, hex_color: str, style: str):
@@ -1941,18 +2124,6 @@ class MainWindow(Background):
         dlg.deleteLater()
 
     # --------------------------------------------------------- cuenta Microsoft
-    def _client_id(self) -> str:
-        return DEFAULT_CLIENT_ID or self.cfg.get("client_id", "")
-
-    def _ask_client_id(self) -> str:
-        text, ok = QInputDialog.getText(
-            self, "Client ID de Azure", "Pega el Application (client) ID de tu app de Azure:",
-            text=self.cfg.get("client_id", ""))
-        if ok and text.strip():
-            self.cfg["client_id"] = text.strip()
-            save_config(self.cfg)
-        return self.cfg.get("client_id", "")
-
     def _upload_skin(self, path: str, variant: str, name: str = ""):
         """Sube una skin PNG a la cuenta del jugador (API oficial de Minecraft)."""
         if self.busy:
@@ -1966,16 +2137,15 @@ class MainWindow(Background):
         except OSError as e:
             show_message(self, "No se pudo leer el archivo", str(e))
             return
-        self._apply_busy(True)
+        self.bus.busy.emit(True)
         self.bus.status.emit("Subiendo tu skin…")
         threading.Thread(target=self._skin_worker, args=(png, variant, name or Path(path).stem), daemon=True).start()
 
     def _skin_worker(self, png: bytes, variant: str, name: str):
         bus = self.bus
         try:
-            token = self._refresh_account()["access_token"]
             body, ctype = skin_multipart(variant, png)
-            profile = mc_api("POST", "/minecraft/profile/skins", token, body, ctype, timeout=60)
+            profile = self._mc_call("POST", "/minecraft/profile/skins", body, ctype, timeout=60)
             url = pick_skin_url(profile)
             if url:
                 self.cfg["account"]["skin_url"] = url
@@ -1984,7 +2154,7 @@ class MainWindow(Background):
             bus.account.emit()                       # recarga el avatar
             bus.status.emit("Skin actualizada")
         except Exception as e:
-            bus.error.emit("No se pudo subir la skin", f"{type(e).__name__}: {e}")
+            bus.error.emit("No se pudo subir la skin", explain(e))
             bus.status.emit("Error al subir la skin")
         finally:
             bus.busy.emit(False)
@@ -1995,57 +2165,91 @@ class MainWindow(Background):
         self.bus.account.emit()
         self.bus.status.emit("Sesión cerrada")
 
+    def _login_or_cancel(self):
+        if self.login_waiting:
+            self.login_cancel.set()
+        else:
+            self._login_microsoft()
+
     def _login_microsoft(self):
         if self.busy:
             return
-        client_id = self._client_id() or self._ask_client_id()
-        if not client_id:
-            return
-        self._apply_busy(True)
+        self.login_cancel.clear()
+        self.login_waiting = True
+        self.bus.busy.emit(True)
         self.bus.status.emit("Abriendo el navegador para iniciar sesión…")
-        threading.Thread(target=self._login_worker, args=(client_id,), daemon=True).start()
+        threading.Thread(target=self._login_worker, daemon=True).start()
 
-    def _login_worker(self, client_id: str):
+    def _login_worker(self):
         bus = self.bus
         try:
-            login_url, state, verifier = mll.microsoft_account.get_secure_login_data(client_id, REDIRECT_URI)
-            if "prompt=" not in login_url:     # que Microsoft deje elegir otra cuenta en vez de reusar la del navegador
-                login_url += ("&" if "?" in login_url else "?") + "prompt=select_account"
-
             captured: dict = {}
 
             class Handler(BaseHTTPRequestHandler):
+                timeout = 3        # los navegadores abren conexiones vacías; sin esto el login se cuelga
+
                 def do_GET(self):
-                    if "code=" in self.path or "error=" in self.path:
-                        captured["url"] = f"{REDIRECT_URI}{self.path}"
+                    query = parse_qs(urlparse(self.path).query)
+                    if query.get("state", [""])[0] != captured.get("state"):
+                        self.send_error(404)               # no es la respuesta de Microsoft
+                        return
+                    captured["code"] = query.get("code", [""])[0]
+                    captured["error"] = query.get("error", [""])[0]
+                    title, text = (("Listo ✔", "Ya puedes cerrar esta pestaña y volver al launcher.")
+                                   if captured["code"] else
+                                   ("No se inició sesión", "Cierra esta pestaña y vuelve a intentarlo en el launcher."))
                     self.send_response(200)
                     self.send_header("Content-Type", "text/html; charset=utf-8")
                     self.end_headers()
                     self.wfile.write(
-                        "<html><body style='font-family:sans-serif;text-align:center;margin-top:15vh;"
-                        "background:#0e0818;color:#f3e8ff'>"
-                        "<h2>Listo ✔</h2><p>Ya puedes cerrar esta pestaña y volver al launcher.</p>"
-                        "</body></html>".encode("utf-8")
-                    )
+                        ("<html><body style='font-family:sans-serif;text-align:center;margin-top:15vh;"
+                         "background:#0e0818;color:#f3e8ff'>"
+                         f"<h2>{title}</h2><p>{text}</p></body></html>").encode("utf-8"))
 
                 def log_message(self, *args):
                     pass
 
-            server = HTTPServer(("localhost", LOGIN_PORT), Handler)
-            server.timeout = 5
-            webbrowser.open(login_url)
+            class Server(HTTPServer):
+                allow_reuse_address = False
 
-            deadline = time.time() + LOGIN_TIMEOUT_S
-            while "url" not in captured and time.time() < deadline:
-                server.handle_request()
-            server.server_close()
+            try:
+                server = Server(("localhost", LOGIN_PORT), Handler)
+            except OSError:                                # puerto ocupado por otro programa
+                server = Server(("localhost", 0), Handler)
+            redirect = f"http://localhost:{server.server_port}"
+            try:
+                login_url, state, verifier = mll.microsoft_account.get_secure_login_data(DEFAULT_CLIENT_ID, redirect)
+                captured["state"] = state
+                login_url += "&prompt=select_account"      # que deje elegir cuenta, no reusar la del navegador
+                server.timeout = 0.5
+                webbrowser.open(login_url)
 
-            if "url" not in captured:
+                deadline = time.time() + LOGIN_TIMEOUT_S
+                while "code" not in captured and time.time() < deadline:
+                    if self.login_cancel.is_set():
+                        raise LoginCancelled
+                    server.handle_request()
+            finally:
+                server.server_close()
+                self.login_waiting = False
+                bus.busy.emit(True)                        # refresca el botón (ya no se puede cancelar)
+
+            if "code" not in captured:
                 raise RuntimeError("Se agotó el tiempo esperando el inicio de sesión.")
+            if captured["error"] == "access_denied":
+                raise LoginCancelled
+            if not captured["code"]:
+                raise RuntimeError(f"Microsoft rechazó el inicio de sesión ({captured['error']}).")
 
-            auth_code = mll.microsoft_account.parse_auth_code_url(captured["url"], state)
             bus.status.emit("Verificando cuenta con Xbox y Minecraft…")
-            data = mll.microsoft_account.complete_login(client_id, None, REDIRECT_URI, auth_code, verifier)
+            try:
+                data = mll.microsoft_account.complete_login(
+                    DEFAULT_CLIENT_ID, None, redirect, captured["code"], verifier)
+            except KeyError as e:
+                raise RuntimeError(
+                    "Xbox no aceptó esa cuenta. Suele pasar si la cuenta nunca creó un perfil de Xbox o si es "
+                    "de un menor sin permiso de su familia. Entra una vez a xbox.com con ella y prueba de nuevo."
+                ) from e
 
             self.cfg["account"] = {
                 "id": data["id"],
@@ -2057,30 +2261,50 @@ class MainWindow(Background):
             save_config(self.cfg)
             bus.account.emit()
             bus.status.emit(f"Sesión iniciada como {data['name']}")
+        except LoginCancelled:
+            bus.status.emit("Inicio de sesión cancelado")
         except Exception as e:
-            bus.error.emit("No se pudo iniciar sesión", f"{type(e).__name__}: {e}")
-            bus.status.emit("Error al iniciar sesión")
+            bus.error.emit("No se pudo iniciar sesión", explain(e))
         finally:
+            self.login_waiting = False
             bus.busy.emit(False)
 
-    def _refresh_account(self) -> dict | None:
-        """Renueva el token de la cuenta de Microsoft guardada."""
-        acc = self.cfg.get("account")
-        if not acc:
-            raise RuntimeError("Inicia sesión con tu cuenta de Microsoft (toca tu avatar) para jugar.")
-        data = mll.microsoft_account.complete_refresh(
-            self._client_id(), None, REDIRECT_URI, acc["refresh_token"]
-        )
-        acc = {
-            "id": data["id"],
-            "name": data["name"],
-            "access_token": data["access_token"],
-            "refresh_token": data["refresh_token"],
-            "skin_url": pick_skin_url(data) or acc.get("skin_url", ""),
-        }
-        self.cfg["account"] = acc
-        save_config(self.cfg)
-        return acc
+    def _get_account(self, min_left_s: int = 600, force: bool = False) -> dict:
+        """Cuenta con un token que sirva al menos min_left_s segundos más. Solo se renueva cuando hace
+        falta: así se abre más rápido y Microsoft no bloquea por hacer demasiadas peticiones."""
+        with self.account_lock:
+            old = self.cfg.get("account")
+            if not old:
+                raise RuntimeError("Inicia sesión con tu cuenta de Microsoft (toca tu avatar) para jugar.")
+            if not force and token_expiry(old.get("access_token", "")) - time.time() > min_left_s:
+                return old
+            try:
+                data = mll.microsoft_account.complete_refresh(DEFAULT_CLIENT_ID, None, None, old["refresh_token"])
+            except KeyError as e:
+                raise RuntimeError("Los servidores de Xbox o Minecraft no respondieron bien. "
+                                   "Prueba otra vez en unos minutos.") from e
+            if self.cfg.get("account") is not old:         # cerró sesión mientras se renovaba
+                raise RuntimeError("Se cerró la sesión.")
+            acc = {
+                "id": data["id"],
+                "name": data["name"],
+                "access_token": data["access_token"],
+                "refresh_token": data["refresh_token"],
+                "skin_url": pick_skin_url(data) or old.get("skin_url", ""),
+            }
+            self.cfg["account"] = acc
+            save_config(self.cfg)
+            return acc
+
+    def _mc_call(self, method: str, path: str, body: bytes | None = None,
+                 content_type: str = "application/json", timeout: int = 30) -> dict:
+        """Llamada a la API de Minecraft con la sesión actual; si el token ya no vale, lo renueva una vez."""
+        try:
+            return mc_api(method, path, self._get_account()["access_token"], body, content_type, timeout)
+        except McApiError as e:
+            if e.code != 401:
+                raise
+        return mc_api(method, path, self._get_account(force=True)["access_token"], body, content_type, timeout)
 
     # --------------------------------------------------------------- catálogo
     def _load_cached_manifest(self):
@@ -2092,7 +2316,7 @@ class MainWindow(Background):
     def _fetch_catalog(self):
         if self.busy:
             return
-        self._apply_busy(True)
+        self.bus.busy.emit(True)
         self.bus.status.emit("Buscando instancias…")
         threading.Thread(target=self._fetch_worker, daemon=True).start()
 
@@ -2102,7 +2326,7 @@ class MainWindow(Background):
             data = fetch_json(MANIFEST_URL)
             entries = parse_manifest(data)
             APP_DIR.mkdir(parents=True, exist_ok=True)
-            MANIFEST_CACHE.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+            write_atomic(MANIFEST_CACHE, json.dumps(data, ensure_ascii=False))
             for e in entries:                       # iconos de las instancias (opcionales)
                 if e["icon_url"]:
                     try:
@@ -2158,7 +2382,7 @@ class MainWindow(Background):
         # Instancias ya instaladas que ya no están en el catálogo (o sin conexión): se pueden jugar igual
         for iid, inst in self.cfg["installed"].items():
             catalog.setdefault(iid, {
-                "id": iid, "name": inst["name"], "summary": inst.get("summary", ""),
+                "id": iid, "name": inst["name"],
                 "version": inst["version"], "local_only": True,
             })
         self.catalog = catalog
@@ -2192,6 +2416,8 @@ class MainWindow(Background):
 
     def _update_play_label(self):
         """El botón dice «Instalar» si la instancia elegida aún no está instalada."""
+        if self.installing:
+            return                             # mientras instala muestra el porcentaje
         missing = bool(self.current) and self.cfg["installed"].get(self.current) is None
         self.btn_play.setText("Instalar" if missing else "Jugar")
 
@@ -2208,12 +2434,14 @@ class MainWindow(Background):
             return
         name = self.catalog[iid]["name"]
         if not confirm(self, "Desinstalar instancia",
-                       f"¿Desinstalar «{name}»?\n\nSe borrarán también sus mods, mundos y configuración.",
+                       f"¿Desinstalar «{name}»?\n\nSe borran sus mods. Tus mundos y ajustes se quedan guardados "
+                       "por si la vuelves a instalar.",
                        yes="Desinstalar", no="Cancelar"):
             return
         game_dir = (INSTANCES_DIR / iid).resolve()
         if INSTANCES_DIR.resolve() in game_dir.parents:   # solo borra dentro de instances/
-            shutil.rmtree(game_dir, ignore_errors=True)
+            for name in ("mods", "mods.anterior"):        # lo demás es del jugador: mundos, ajustes, capturas…
+                shutil.rmtree(game_dir / name, ignore_errors=True)
         del self.cfg["installed"][iid]
         save_config(self.cfg)
         self._rebuild_catalog(select=iid)
@@ -2243,7 +2471,7 @@ class MainWindow(Background):
             return
         self.cfg["last_instance"] = iid
         save_config(self.cfg)
-        self._apply_busy(True)
+        self.bus.busy.emit(True)
         worker = self._install_worker if self.cfg["installed"].get(iid) is None else self._launch_worker
         threading.Thread(target=worker, args=(iid,), daemon=True).start()
 
@@ -2252,23 +2480,26 @@ class MainWindow(Background):
         bus = self.bus
         entry = self.catalog[iid]
         try:
-            self._install(entry, is_update=False)
+            self._install(entry)
             bus.catalog.emit(iid)
             bus.status.emit(f"«{entry['name']}» instalada")
         except Exception as e:
-            bus.error.emit("Error al instalar", f"{type(e).__name__}: {e}")
-            bus.status.emit("Error")
+            bus.error.emit("Error al instalar", explain(e))
         finally:
             bus.busy.emit(False)
 
-    def _install(self, entry: dict, is_update: bool) -> dict:
+    def _install(self, entry: dict) -> dict:
         """Descarga e instala la instancia. Se ejecuta en un hilo de trabajo."""
         iid = entry["id"]
         self.installing = iid
         started = time.time()
         cb = self._make_callback()
         game_dir = INSTANCES_DIR / iid
+        # Se mira la carpeta y no config.json: si este se dañó, ahí puede haber mundos que no hay que borrar
+        is_update = game_dir.exists()
         tmp = DOWNLOADS_DIR / f"{iid}.mrpack"
+        mods, old_mods = game_dir / "mods", game_dir / "mods.anterior"
+        saved: dict = {}
         MC_DIR.mkdir(parents=True, exist_ok=True)
         game_dir.mkdir(parents=True, exist_ok=True)
         try:
@@ -2276,8 +2507,14 @@ class MainWindow(Background):
             download_file(entry["mrpack_url"], tmp, cb, entry.get("sha256", ""))
 
             if is_update:
-                # Se reemplazan los mods; mundos y ajustes del jugador se conservan
-                shutil.rmtree(game_dir / "mods", ignore_errors=True)
+                # Se reemplazan los mods; mundos, controles y opciones del jugador se conservan.
+                # Los mods anteriores se apartan: si algo falla, vuelven a su sitio.
+                saved = {n: (game_dir / n).read_bytes() for n in PLAYER_FILES if (game_dir / n).is_file()}
+                if old_mods.exists():                  # quedó de una actualización interrumpida
+                    shutil.rmtree(mods, ignore_errors=True)
+                elif mods.exists():
+                    mods.rename(old_mods)
+            fetch_mods(tmp, game_dir, cb, old_mods if is_update else None)
 
             ensure_java(cb)
             cb["setStatus"](f"Instalando «{entry['name']}»…")
@@ -2288,20 +2525,25 @@ class MainWindow(Background):
                 mrpack_install_options={"optionalFiles": []},
             )
             launch_version = mll.mrpack.get_mrpack_launch_version(str(tmp))
-            info = mll.mrpack.get_mrpack_information(str(tmp))
+            if not (MC_DIR / "versions" / launch_version / f"{launch_version}.json").exists():
+                raise RuntimeError("Minecraft o su cargador de mods no se instaló completo. Vuelve a intentarlo.")
+            shutil.rmtree(old_mods, ignore_errors=True)
         except Exception:
             self.bus.percent.emit(-1)           # quita el gris del cuadrado
             if not is_update:
                 shutil.rmtree(game_dir, ignore_errors=True)
+            elif old_mods.exists():
+                shutil.rmtree(mods, ignore_errors=True)
+                old_mods.rename(mods)
             raise
         finally:
+            for name, content in saved.items():
+                (game_dir / name).write_bytes(content)
             tmp.unlink(missing_ok=True)
 
         record = {
             "name": entry["name"],
-            "summary": entry.get("summary", ""),
             "version": entry["version"],
-            "minecraft_version": info.get("minecraftVersion", "?"),
             "launch_version": launch_version,
         }
         self.cfg["installed"][iid] = record
@@ -2317,20 +2559,15 @@ class MainWindow(Background):
         try:
             record = self.cfg["installed"].get(iid)
             if self._needs_install(iid):
-                record = self._install(entry, is_update=record is not None)
+                record = self._install(entry)
                 bus.catalog.emit(iid)
 
-            # Cuenta de Microsoft (renovando el token)
-            try:
-                account = self._refresh_account()
-            except Exception as e:
-                raise RuntimeError(
-                    f"No se pudo renovar tu sesión de Microsoft ({type(e).__name__}). "
-                    "Toca tu avatar, cierra sesión e inicia de nuevo."
-                ) from e
+            # Cuenta de Microsoft (se renueva sola si le queda poco)
+            account = self._get_account(min_left_s=2 * 3600)
             username, player_uuid, token = account["name"], account["id"], account["access_token"]
 
             ram = int(self.cfg["ram"].get(iid, entry.get("ram_mb", DEFAULT_RAM_MB)))
+            ram = min(ram, max_ram_mb())             # pedir más RAM de la que hay impide abrir el juego
             options = {
                 "username": username,
                 "uuid": player_uuid,
@@ -2345,7 +2582,6 @@ class MainWindow(Background):
             bus.status.emit(f"Iniciando «{entry['name']}»…")
             LOGS_DIR.mkdir(parents=True, exist_ok=True)
             no_window = 0x08000000 if sys.platform.startswith("win") else 0   # sin ventana de consola
-            self.game_running = True
             proc = subprocess.Popen(
                 cmd, cwd=str(game_dir), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                 text=True, encoding="utf-8", errors="replace", bufsize=1, creationflags=no_window)
@@ -2354,17 +2590,16 @@ class MainWindow(Background):
                     line = line.rstrip("\r\n")
                     fh.write(line + "\n")
                     bus.log.emit(line)
-            proc.wait()
-            bus.status.emit("Minecraft se cerró")
+            code = proc.wait()
+            bus.status.emit(f"Minecraft se cerró (código {code})")
+            if code != 0:
+                bus.error.emit("Minecraft se cerró con un error",
+                               "Para ver qué pasó, abre la tuerca y entra a Logs. Si le pides ayuda a alguien, "
+                               "usa «Copiar todo» y mándale el texto.")
         except Exception as e:
-            bus.error.emit("Error al iniciar", f"{type(e).__name__}: {e}")
-            bus.status.emit("Error")
+            bus.error.emit("Error al iniciar", explain(e))
         finally:
-            self.game_running = False
             bus.busy.emit(False)
-
-
-PIXEL_FONT = False
 
 
 def run_pending_update() -> bool:
@@ -2377,18 +2612,45 @@ def run_pending_update() -> bool:
         info = parse_update(fetch_json(UPDATE_URL, timeout=6))
     except Exception:
         return False                       # sin internet: se abre la versión actual
-    if (not info or not info["installer_url"]
+    if (not info
+            or not re.fullmatch(r"[0-9a-f]{64}", info["installer_sha256"])      # sin huella no se instala
             or parse_version(info["version"]) <= parse_version(LAUNCHER_VERSION)):
         return False
 
-    theme = QColor(load_config().get("theme", DEFAULT_THEME))
-    QApplication.instance().setStyleSheet(
-        build_qss(PIXEL_FONT, make_palette(theme.name() if theme.isValid() else DEFAULT_THEME)))
+    # Si el instalador no logra instalarse (antivirus, archivo bloqueado…), sin este límite el
+    # launcher se cerraría en cada arranque para actualizarse y nunca se podría abrir.
+    try:
+        last = json.loads(UPDATE_ATTEMPT_FILE.read_text(encoding="utf-8"))
+        tries = int(last["tries"]) if last["version"] == info["version"] else 0
+    except Exception:
+        tries = 0
+    if tries > 2:
+        return False
+
+    cfg = load_config()
+    theme = QColor(cfg.get("theme", DEFAULT_THEME))
+    pal = make_palette(theme.name() if theme.isValid() else DEFAULT_THEME, cfg.get("theme_style", "vivid"))
+    RoundedDialog.surface = QColor(*pal["dlg_rgb"])
+    RoundedDialog.edge = QColor(*pal["li_rgb"], 80)
+    QApplication.instance().setStyleSheet(build_qss(pal))
+
+    def count_try():
+        try:
+            write_atomic(UPDATE_ATTEMPT_FILE, json.dumps({"version": info["version"], "tries": tries + 1}))
+        except OSError:
+            pass
+
+    if tries == 2:
+        count_try()
+        show_message(None, "No se pudo instalar la actualización",
+                     f"La versión {info['version']} no se instaló sola. Descarga TOMATE77K-setup.exe desde "
+                     "github.com/Tomate77K/Mi-launcher (Releases) y ábrelo.\n\nMientras, se abrirá la versión actual.")
+        return False
 
     bus = Bus()
     dlg = UpdateDialog(None, info["version"])
     result = {"error": ""}
-    setup = Path(tempfile.gettempdir()) / "TOMATE77K-setup.exe"
+    setup = Path(tempfile.mkdtemp(prefix="tomate77k-")) / "TOMATE77K-setup.exe"
     state = {"max": 1}
 
     def set_max(m):
@@ -2404,7 +2666,7 @@ def run_pending_update() -> bool:
             if setup.stat().st_size < 1_000_000:
                 raise RuntimeError("El archivo descargado no parece un instalador válido.")
         except Exception as e:
-            result["error"] = f"{type(e).__name__}: {e}"
+            result["error"] = explain(e)
         bus.upd_done.emit(result["error"])
 
     bus.upd_progress.connect(dlg.bar.setValue)
@@ -2417,20 +2679,31 @@ def run_pending_update() -> bool:
                      f"{result['error']}\n\nSe abrirá la versión actual.")
         return False
     flags = 0x00000008 | 0x00000200 if sys.platform.startswith("win") else 0
-    subprocess.Popen([str(setup), "/SILENT", "/SUPPRESSMSGBOXES", "/NOCANCEL", "/CLOSEAPPLICATIONS"],
-                     close_fds=True, creationflags=flags)
+    count_try()
+    try:
+        subprocess.Popen([str(setup), "/SILENT", "/SUPPRESSMSGBOXES", "/NOCANCEL", "/CLOSEAPPLICATIONS"],
+                         close_fds=True, creationflags=flags)
+    except OSError as e:
+        show_message(None, "No se pudo actualizar",
+                     f"Windows no dejó abrir el instalador ({e}).\n\nSe abrirá la versión actual.")
+        return False
     return True
 
 
 def main():
-    global PIXEL_FONT
     migrate_legacy_dir()
     app = QApplication(sys.argv)
     app.setApplicationName(LAUNCHER_NAME)
-    family, pixel = load_fonts()
+    family = load_fonts()
     if family:
         app.setFont(QFont(family, 11))
-    PIXEL_FONT = pixel
+    APP_DIR.mkdir(parents=True, exist_ok=True)
+    lock = QLockFile(str(APP_DIR / "launcher.lock"))      # dos launchers a la vez se pisarían los archivos
+    lock.setStaleLockTime(0)
+    if not lock.tryLock(300) and lock.error() == QLockFile.LockError.LockFailedError:
+        app.setStyleSheet(build_qss(make_palette(DEFAULT_THEME)))
+        show_message(None, "El launcher ya está abierto", "Búscalo en la barra de tareas.")
+        sys.exit(0)
     if run_pending_update():
         sys.exit(0)                      # el instalador reemplaza el programa y lo reabre
     window = MainWindow()

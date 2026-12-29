@@ -8,7 +8,7 @@ __pycache__/
 .venv/
 venv/
 
-# Build de PyInstaller
+# Build
 build/
 dist/
 *.spec
