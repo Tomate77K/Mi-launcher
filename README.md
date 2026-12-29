@@ -43,14 +43,13 @@ python launcher.py
 
 ## Launcher updates (for the author)
 
-1. Raise `LAUNCHER_VERSION` in `launcher.py` (and the version in `version_info.txt`) and build with `build_un_solo_exe.bat`.
-2. Create a GitHub Release (for example `app-0.8`) and attach the new `client.exe`.
-3. Edit `latest.json`: set `version` and the release download `url` (it must start with `https://github.com/Tomate77K/`). Optional: `sha256` of the file.
-4. When players open the launcher they are offered the update; it downloads, replaces itself and restarts.
+1. Raise `LAUNCHER_VERSION` in `launcher.py` and commit it.
+2. GitHub Actions builds the installer, creates the release (`app-<version>`) and updates `latest.json` by itself.
+3. When players open the launcher, it verifies the new installer (SHA-256), installs it and restarts.
 
 ---
 
-# 77K (español)
+# CLIENT77K (español)
 
 Un launcher pequeño y sin fines de lucro para **Minecraft: Java Edition**, hecho en Python con minecraft-launcher-lib y una interfaz Qt (PySide6). Es para uso personal y para un grupo pequeño de amigos.
 
@@ -80,7 +79,6 @@ Los tokens de sesión se guardan solo en tu computador. No hay servidor propio n
 
 ## Actualizar el launcher (para el autor)
 
-1. Sube `LAUNCHER_VERSION` en `launcher.py` (y la versión en `version_info.txt`) y compila con `build_un_solo_exe.bat`.
-2. Crea una Release en GitHub (por ejemplo `app-0.8`) y adjunta el nuevo `client.exe`.
-3. Edita `latest.json`: cambia `version` y la `url` de descarga de la release (debe empezar con `https://github.com/Tomate77K/`). Opcional: `sha256` del archivo.
-4. Al abrir el launcher, los jugadores reciben la oferta de actualizar; se descarga, se reemplaza solo y se reinicia.
+1. Sube el número de `LAUNCHER_VERSION` en `launcher.py` y haz commit.
+2. GitHub Actions compila el instalador, crea la release (`app-<versión>`) y actualiza `latest.json` solo.
+3. Al abrir el launcher, los jugadores reciben la versión nueva: se comprueba (SHA-256), se instala y se reinicia.
