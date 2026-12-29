@@ -57,7 +57,7 @@ jobs:
           --include-data-files=icon.ico=icon.ico --include-data-dir=fonts=fonts
           --include-package=minecraft_launcher_lib --include-package-data=certifi
           --include-package-data=minecraft_launcher_lib
-          --company-name=Tomate77K --product-name=TOMATE77K --file-description=TOMATE77K
+          --company-name=Tomate77K --product-name=CLIENT77K --file-description=CLIENT77K
           --file-version=${{ steps.ver.outputs.fileversion }}
           --product-version=${{ steps.ver.outputs.fileversion }}
           --output-filename=TOMATE77K.exe --output-dir=dist launcher.py
@@ -82,15 +82,15 @@ jobs:
         run: |
           $v = "${{ steps.ver.outputs.version }}"
           $tag = "app-$v"
-          $setup = "installer_out/TOMATE77K-setup.exe"
+          $setup = "installer_out/CLIENT77K-setup.exe"
           $setupHash = (Get-FileHash $setup -Algorithm SHA256).Hash.ToLower()
-          $setupUrl = "https://github.com/${{ github.repository }}/releases/download/$tag/TOMATE77K-setup.exe"
+          $setupUrl = "https://github.com/${{ github.repository }}/releases/download/$tag/CLIENT77K-setup.exe"
 
           gh release view $tag *> $null
           if ($LASTEXITCODE -eq 0) {
             gh release upload $tag $setup --clobber
           } else {
-            gh release create $tag $setup --title "TOMATE77K $v" --notes "Versión $v"
+            gh release create $tag $setup --title "CLIENT77K $v" --notes "Versión $v"
           }
           if ($LASTEXITCODE -ne 0) { exit 1 }
 

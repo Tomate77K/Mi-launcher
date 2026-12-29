@@ -68,7 +68,7 @@ requests.Session.request = _request_with_timeout
 
 BRAND_NAME = "TOMATE77K"
 LAUNCHER_NAME = BRAND_NAME
-LAUNCHER_VERSION = "1.16"
+LAUNCHER_VERSION = "1.17"
 
 # Actualizaciones del propio launcher: un archivo latest.json en el repositorio (ver README).
 UPDATE_URL = "https://raw.githubusercontent.com/Tomate77K/Mi-launcher/main/latest.json"
@@ -218,8 +218,6 @@ QPushButton:pressed { background-color: @ACCENT_PRESSED@; }
 QPushButton:disabled { background-color: @ACCENT_DISABLED@; color: @DIS_TEXT@; }
 QPushButton#play { padding: 15px 30px; font-size: 18px; }     /* Monocraft se ve más nítida en múltiplos de 9 px */
 QPushButton#play:disabled { color: @TEXT@; }
-QPushButton#gear { font-size: 30px; }
-QPushButton#more { font-size: 22px; }
 QPushButton#avatar {
     background-color: rgba(255, 255, 255, 22); border: 1px solid rgba(@LI@, 80);
     border-radius: 20px; padding: 0;
@@ -1128,9 +1126,26 @@ def parse_update(data) -> dict | None:
 
 def installed_with_installer() -> bool:
     """True si es el programa compilado (Nuitka define __compiled__) y se instaló con
-    TOMATE77K-setup.exe (junto al .exe está el desinstalador)."""
+    CLIENT77K-setup.exe (junto al .exe está el desinstalador)."""
     folders = {Path(__file__).resolve().parent, Path(sys.argv[0]).resolve().parent}
     return "__compiled__" in globals() and any((d / "unins000.exe").exists() for d in folders)
+
+
+# Iconos de la tuerca y los tres puntos, hechos de cuadrados como la letra: (lado del cuadrado en px, dibujo)
+PIXEL_ICONS = {
+    "⚙": (3, ("....xxx....",
+              ".xx.xxx.xx.",
+              ".xxxxxxxxx.",
+              "..xxxxxxx..",
+              "xxxx...xxxx",
+              "xxxx...xxxx",
+              "xxxx...xxxx",
+              "..xxxxxxx..",
+              ".xxxxxxxxx.",
+              ".xx.xxx.xx.",
+              "....xxx....")),
+    "⋯": (4, ("x..x..x",)),
+}
 
 
 class PillButton(QPushButton):
@@ -1175,8 +1190,18 @@ class PillButton(QPushButton):
             p.setPen(self.on_accent)
         else:
             p.setPen(self.text_color)
-        p.setFont(self.font())
-        p.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, self.text())
+        if self.text() in PIXEL_ICONS:
+            side, rows = PIXEL_ICONS[self.text()]
+            left = (self.width() - side * len(rows[0])) // 2
+            top = (self.height() - side * len(rows)) // 2
+            p.setRenderHint(QPainter.RenderHint.Antialiasing, False)      # cuadrados nítidos, sin rayas entre ellos
+            for y, row in enumerate(rows):
+                for x, cell in enumerate(row):
+                    if cell == "x":
+                        p.fillRect(left + x * side, top + y * side, side, side, p.pen().color())
+        else:
+            p.setFont(self.font())
+            p.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, self.text())
         p.end()
 
 
@@ -2996,14 +3021,14 @@ def run_pending_update() -> bool:
     if tries == 2:
         count_try()
         show_message(None, "No se pudo instalar la actualización",
-                     f"La versión {info['version']} no se instaló sola. Descarga TOMATE77K-setup.exe desde "
+                     f"La versión {info['version']} no se instaló sola. Descarga CLIENT77K-setup.exe desde "
                      "github.com/Tomate77K/Mi-launcher (Releases) y ábrelo.\n\nMientras, se abrirá la versión actual.")
         return False
 
     bus = Bus()
     dlg = UpdateDialog(None, info["version"])
     result = {"error": ""}
-    setup = Path(tempfile.mkdtemp(prefix="tomate77k-")) / "TOMATE77K-setup.exe"
+    setup = Path(tempfile.mkdtemp(prefix="tomate77k-")) / "CLIENT77K-setup.exe"
     state = {"max": 1}
 
     def set_max(m):
