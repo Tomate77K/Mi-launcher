@@ -26,7 +26,7 @@ A small, non-commercial custom launcher for **Minecraft: Java Edition**, written
 
 - Python 3.10 or newer
 - `pip install -r requirements.txt` (minecraft-launcher-lib and PySide6)
-- The `fonts/` folder holds the Poppins font (SIL Open Font License 1.1), used by the interface. Keep the folder next to `launcher.py`.
+- The `fonts/` folder holds the [Monocraft](https://github.com/IdreesInc/Monocraft) font (SIL Open Font License 1.1), used by the interface. Keep the folder next to `launcher.py`.
 
 ## Run
 

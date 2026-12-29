@@ -13,6 +13,7 @@ import copy
 import ctypes
 import errno
 import hashlib
+import html
 import json
 import os
 import re
@@ -30,18 +31,19 @@ import webbrowser
 import zipfile
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import date
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 from PySide6.QtCore import (QEasingCurve, QLockFile, QObject, QParallelAnimationGroup, QPoint, QPropertyAnimation,
-                            QRectF, QSize, Qt, QUrl, Signal)
+                            QRectF, QSize, Qt, QUrl, QVariantAnimation, Signal)
 from PySide6.QtGui import (QColor, QDesktopServices, QFont, QFontDatabase, QIcon, QImage,
                            QLinearGradient, QPainter, QPainterPath, QPen, QPixmap, QRadialGradient)
 from PySide6.QtWidgets import (QApplication, QColorDialog, QDialog, QFileDialog, QFrame,
                                QGraphicsDropShadowEffect, QHBoxLayout, QLabel,
                                QLineEdit, QListWidget, QListWidgetItem, QMenu, QPlainTextEdit, QProgressBar,
-                               QPushButton, QScrollArea, QSlider, QVBoxLayout,
+                               QPushButton, QScrollArea, QSizePolicy, QSlider, QVBoxLayout,
                                QWidget)
 
 import certifi
@@ -66,7 +68,7 @@ requests.Session.request = _request_with_timeout
 
 BRAND_NAME = "TOMATE77K"
 LAUNCHER_NAME = BRAND_NAME
-LAUNCHER_VERSION = "1.15"
+LAUNCHER_VERSION = "1.16"
 
 # Actualizaciones del propio launcher: un archivo latest.json en el repositorio (ver README).
 UPDATE_URL = "https://raw.githubusercontent.com/Tomate77K/Mi-launcher/main/latest.json"
@@ -106,10 +108,12 @@ DEFAULT_SKIN_ACCOUNT = "MHF_Steve"
 DEFAULT_CONFIG = {
     "installed": {},            # id -> datos de la instancia instalada
     "ram": {},                  # id -> RAM elegida por el usuario (en MB)
+    "last_played": {},          # id -> momento de la última partida
     "last_instance": None,
     "account": None,
     "theme": "#8b2fe0",         # color principal elegido en Personalización
     "theme_style": "vivid",     # vivid (neón), pastel o matte (mate)
+    "theme_auto": True,         # el color sale del logo de la instancia, hasta que el jugador elija otro
 }
 
 # ----------------------------------------------------------------- apariencia
@@ -192,10 +196,11 @@ def make_palette(hex_color: str, style: str = "vivid") -> dict:
 
 
 QSS = """
-QWidget { color: @TEXT@; font-size: 14px; }
+QWidget { color: @TEXT@; font-family: Monocraft; font-weight: bold; font-size: 14px; }
 QLabel { background: transparent; }
-QLabel#title { font-weight: bold; }
-QLabel#head { font-size: 17px; font-weight: bold; }
+QLabel#head { font-size: 18px; }
+QLabel#instname { font-size: 27px; }
+QLabel#step { font-size: 18px; padding-right: 4px; }     /* sin ese aire se corta el último punto de «…» */
 QLabel#muted { color: @MUTED@; font-size: 13px; }
 
 QFrame#card {
@@ -206,12 +211,13 @@ QFrame#card {
 
 QPushButton {
     background-color: @ACCENT@; color: @BTN_TEXT@; border: none; border-radius: 20px;
-    padding: 12px 28px; font-weight: bold;
+    padding: 16px 28px;     /* con menos de 40 px de alto, Qt quita las esquinas redondas */
 }
 QPushButton:hover { background-color: @ACCENT_HOVER@; }
 QPushButton:pressed { background-color: @ACCENT_PRESSED@; }
 QPushButton:disabled { background-color: @ACCENT_DISABLED@; color: @DIS_TEXT@; }
-QPushButton#play { padding: 13px 38px; font-size: 16px; }
+QPushButton#play { padding: 15px 30px; font-size: 18px; }     /* Monocraft se ve más nítida en múltiplos de 9 px */
+QPushButton#play:disabled { color: @TEXT@; }
 QPushButton#gear { font-size: 30px; }
 QPushButton#more { font-size: 22px; }
 QPushButton#avatar {
@@ -243,7 +249,7 @@ QListWidget::item:hover { background-color: rgba(255, 255, 255, 16); }
 QListWidget::item:selected { background-color: rgba(@AC@, 110); color: @TEXT@; }
 QLabel#value {
     background-color: rgba(255, 255, 255, 18); border: 1px solid rgba(@LI@, 70);
-    border-radius: 16px; padding: 9px 14px; font-weight: bold;
+    border-radius: 16px; padding: 9px 14px;
 }
 QSlider { min-height: 26px; }
 QSlider::groove:horizontal { height: 8px; background: rgba(255, 255, 255, 30); border-radius: 4px; }
@@ -253,7 +259,7 @@ QSlider::handle:horizontal { width: 22px; height: 22px; margin: -8px 0; border-r
 QDialog { background: transparent; }
 QPlainTextEdit {
     background-color: #0a0612; border: 1px solid rgba(@LI@, 70); border-radius: 18px;
-    padding: 10px; font-family: Consolas, "Courier New", monospace; font-size: 12px;
+    padding: 10px; font-size: 12px;
 }
 
 QMenu { background-color: @MENU@; border: 1px solid rgba(@LI@, 90); border-radius: 20px; padding: 8px; }
@@ -265,7 +271,7 @@ QMenu::item:disabled { color: @DIS_TEXT@; }
 
 QToolTip {
     background-color: @MENU@; color: @TEXT@; border: 1px solid rgba(@LI@, 90);
-    padding: 6px 10px;
+    padding: 6px 10px; font-family: Monocraft; font-weight: bold; font-size: 14px;     /* no la hereda de QWidget */
 }
 
 QScrollBar:horizontal { background: transparent; height: 8px; margin: 1px; }
@@ -290,19 +296,50 @@ def resource_path(rel: str) -> Path:
     return Path(__file__).resolve().parent / rel
 
 
-def load_fonts() -> str:
-    """Registra las fuentes de la carpeta fonts/ y devuelve la familia Poppins ("" si no está)."""
+def load_fonts() -> None:
+    """Registra las fuentes de la carpeta fonts/ (Monocraft, que se pide en la hoja de estilos)."""
     for f in resource_path("fonts").glob("*.ttf"):
         QFontDatabase.addApplicationFont(str(f))
-    return next((fam for fam in QFontDatabase.families() if fam.lower().startswith("poppins")), "")
 
 
 class Background(QWidget):
-    """Fondo de la ventana: degradado vertical (negro arriba, color del tema abajo).
+    """Fondo de la ventana: degradado vertical (negro arriba, color del tema abajo) y, encima,
+    el logo de la instancia elegida muy desenfocado, que cambia con un fundido.
     El marco, los botones de cerrar/minimizar y el icono son los normales de Windows."""
 
     bg_bottom = (96, 30, 150)
     bg_glow = (150, 60, 220)
+
+    def __init__(self):
+        super().__init__()
+        self._art = self._old_art = QPixmap()
+        self._art_fade = QVariantAnimation(self, startValue=0.0, endValue=1.0, duration=450)
+        self._art_fade.valueChanged.connect(lambda _v: self.update())
+        self._tint = QVariantAnimation(self, startValue=0.0, endValue=1.0, duration=350)
+        self._tint.valueChanged.connect(self._mix_colors)
+        self._tint_from = self._tint_to = (self.bg_bottom, self.bg_glow)
+
+    def set_colors(self, bottom: tuple, glow: tuple):
+        self._tint.stop()
+        self._tint_from, self._tint_to = (self.bg_bottom, self.bg_glow), (bottom, glow)
+        self._tint.start()
+
+    def _mix_colors(self, t: float):
+        self.bg_bottom, self.bg_glow = (tuple(round(a + (b - a) * t) for a, b in zip(old, new))
+                                        for old, new in zip(self._tint_from, self._tint_to))
+        self.update()
+
+    def set_art(self, art: QPixmap):
+        self._old_art, self._art = self._art, art
+        self._art_fade.stop()
+        self._art_fade.start()
+
+    def _paint_art(self, p: QPainter, art: QPixmap, opacity: float):
+        side = max(self.width(), self.height())
+        p.setOpacity(opacity)
+        if not art.isNull():
+            p.drawPixmap((self.width() - side) // 2, (self.height() - side) // 2, side, side, art)
+        p.setOpacity(1.0)
 
     def paintEvent(self, _event):
         p = QPainter(self)
@@ -312,6 +349,11 @@ class Background(QWidget):
         grad.setColorAt(0.30, QColor(0, 0, 0))
         grad.setColorAt(1.0, QColor(*self.bg_bottom))
         p.fillRect(rect, grad)
+
+        fade = self._art_fade.currentValue() or 0.0
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        self._paint_art(p, self._old_art, 0.35 * (1.0 - fade))
+        self._paint_art(p, self._art, 0.35 * fade)
 
         # brillo suave y simétrico en la parte baja
         glow = QRadialGradient(rect.center().x(), rect.bottom() + 20, rect.width() * 0.7)
@@ -330,6 +372,25 @@ class TileButton(QPushButton):
     def __init__(self):
         super().__init__()
         self._progress = -1.0       # -1 = a todo color; 0 = todo gris; entre 0 y 1 = descargando
+        self._grow = QVariantAnimation(self, startValue=52, endValue=60, duration=140)      # lado del logo
+        self._grow.valueChanged.connect(lambda side: self.setIconSize(QSize(side, side)))
+        self.setIconSize(QSize(52, 52))
+        self.toggled.connect(self._resize_logo)
+
+    def _resize_logo(self, *_):
+        """El logo crece al pasar el ratón y se queda grande en la instancia elegida."""
+        big = self.isChecked() or self.underMouse()
+        self._grow.setDirection(QVariantAnimation.Direction.Forward if big else QVariantAnimation.Direction.Backward)
+        if self.iconSize().width() != (60 if big else 52):
+            self._grow.start()
+
+    def enterEvent(self, event):
+        super().enterEvent(event)
+        self._resize_logo()
+
+    def leaveEvent(self, event):
+        super().leaveEvent(event)
+        self._resize_logo()
 
     def set_progress(self, value: float):
         self._progress = value
@@ -374,6 +435,32 @@ def rounded_pixmap(src: QPixmap, size: int, radius: int, smooth: bool = True) ->
     p.drawPixmap((size - scaled.width()) // 2, (size - scaled.height()) // 2, scaled)
     p.end()
     return out
+
+
+def blurred_pixmap(path: Path) -> QPixmap:
+    """Imagen muy desenfocada para el fondo: se encoge y se vuelve a agrandar poco a poco."""
+    img = QImage(str(path))
+    if img.isNull():
+        return QPixmap()
+    for size in (16, 32, 64, 128, 256, 512):
+        img = img.scaled(size, size, Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.SmoothTransformation)
+    return QPixmap.fromImage(img)
+
+
+def logo_color(path: Path) -> str:
+    """Color más llamativo de un logo: el tono que más pesa entre sus píxeles vivos ("" si no hay)."""
+    img = QImage(str(path))
+    if img.isNull():
+        return ""
+    img = img.scaled(32, 32, Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.SmoothTransformation)
+    weights = [0.0] * 12                      # el círculo de color en 12 trozos de 30°
+    for y in range(32):
+        for x in range(32):
+            c = img.pixelColor(x, y)
+            weights[int(c.hsvHueF() * 12) % 12] += c.hsvSaturationF() * c.valueF() * c.alphaF()
+    if max(weights) < 5:                      # logo gris o casi negro
+        return ""
+    return QColor.fromHslF((weights.index(max(weights)) + 0.5) / 12, 0.75, 0.5).name()
 
 
 def head_pixmap(skin_path: str, size: int, radius: int | None = None) -> QPixmap | None:
@@ -441,6 +528,31 @@ def cape_pixmap(cape_path: str, height: int) -> QPixmap | None:
     return QPixmap.fromImage(back).scaledToHeight(height, Qt.TransformationMode.FastTransformation)
 
 
+def no_cape_pixmap(height: int, worn: QPixmap | None) -> QPixmap:
+    """Icono de «Sin capa»: la capa que se lleva puesta, transparente y tachada (se va a quitar).
+    Si no se lleva ninguna, solo la silueta transparente de una capa de Minecraft."""
+    if not worn:
+        img = QImage(10, 16, QImage.Format.Format_ARGB32)      # las capas miden 10 x 16 píxeles
+        img.fill(QColor(255, 255, 255, 110))                   # borde
+        for x in range(1, 9):
+            for y in range(1, 15):
+                img.setPixelColor(x, y, QColor(255, 255, 255, 45))
+        return QPixmap.fromImage(img).scaledToHeight(height, Qt.TransformationMode.FastTransformation)
+    out = QPixmap(worn.size())
+    out.fill(Qt.GlobalColor.transparent)
+    p = QPainter(out)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    p.setOpacity(0.35)
+    p.drawPixmap(0, 0, worn)
+    p.setOpacity(1.0)
+    w, h = out.width(), out.height()
+    for color, width in ((QColor(30, 26, 42), 11), (QColor(240, 70, 90), 5)):      # raya con borde oscuro
+        p.setPen(QPen(color, width, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        p.drawLine(11, h - 18, w - 11, 18)
+    p.end()
+    return out
+
+
 def silhouette_pixmap(size: int) -> QPixmap:
     """Silueta genérica (dibujo propio) mientras carga el avatar o si no hay conexión."""
     out = QPixmap(size, size)
@@ -487,7 +599,7 @@ def load_config() -> dict:
             except OSError:
                 pass
     cfg = {**copy.deepcopy(DEFAULT_CONFIG), **loaded}
-    for key in ("installed", "ram"):
+    for key in ("installed", "ram", "last_played"):
         if not isinstance(cfg[key], dict):
             cfg[key] = {}
     for old in ("mode", "username", "shortcut_asked", "client_id"):      # opciones de versiones anteriores
@@ -585,6 +697,35 @@ def token_expiry(token: str) -> float:
         return float(json.loads(base64.urlsafe_b64decode(part + "=" * (-len(part) % 4)))["exp"])
     except Exception:
         return 0.0
+
+
+def friendly_status(text: str) -> tuple[str, str]:
+    """(paso, archivo) que se enseñan junto al botón. Los mensajes propios acaban en «…» y pasan tal cual;
+    los de minecraft-launcher-lib vienen en inglés, uno por archivo ("" = no mostrar)."""
+    if text.endswith("…"):
+        return text, ""
+    for start, step in (("Extract ", "Copiando archivos…"),
+                        ("Install java", "Preparando Java…"),
+                        ("Mod ", "Descargando mods…"),
+                        ("Download ", "Descargando el juego…")):
+        if text.startswith(start):
+            return step, text[len(start):].rstrip("]").rsplit("/", 1)[-1] if start != "Install java" else ""
+    if text.startswith("Installing "):              # «Installing Fabric 0.20.1 for Minecraft 26.3»
+        name, version = (text.split() + ["", ""])[1:3]
+        return f"Instalando {name}…", version
+    if text.startswith("Running "):
+        return "Instalando el cargador…", ""
+    return "", ""
+
+
+def last_played_text(when: float, today: date) -> str:
+    day = date.fromtimestamp(when)
+    days = (today - day).days
+    if days <= 0:
+        return "Jugaste hoy"
+    if days == 1:
+        return "Jugaste ayer"
+    return f"Jugaste hace {days} días" if days < 30 else f"Jugaste el {day:%d/%m/%Y}"
 
 
 def slugify(name: str) -> str:
@@ -885,6 +1026,7 @@ def fetch_mods(mrpack: Path, game_dir: Path, cb: dict, reuse_dir: Path | None = 
                 failed.append(futures[fut])
                 last = e
             cb["setProgress"](n)
+            cb["setStatus"](f"Mod {n} de {len(jobs)} · {futures[fut]}")
     if failed:
         names = ", ".join(sorted(failed)[:5]) + ("…" if len(failed) > 5 else "")
         raise RuntimeError(f"No se pudieron descargar {len(failed)} de {len(jobs)} mods ({names}).\n\n{explain(last)}")
@@ -892,6 +1034,56 @@ def fetch_mods(mrpack: Path, game_dir: Path, cb: dict, reuse_dir: Path | None = 
 
 # Ajustes del jugador que un modpack suele traer y que no deben pisarse al actualizar
 PLAYER_FILES = ("options.txt", "optionsof.txt", "optionsshaders.txt")
+
+PACK_LIST = "archivos-del-modpack.json"     # en la carpeta de la instancia: {ruta: sha1} de lo que puso el modpack
+
+
+def modpack_files(mrpack: Path) -> dict:
+    """{ruta: sha1} de todo lo que el modpack pone en la carpeta de la instancia."""
+    with zipfile.ZipFile(mrpack) as zf:
+        files = {f["path"]: f["hashes"]["sha1"].lower() for f in json.loads(zf.read("modrinth.index.json"))["files"]}
+        for name in zf.namelist():
+            folder, _, path = name.partition("/")
+            if folder in ("overrides", "client-overrides") and path and not path.endswith("/"):
+                files[path] = hashlib.sha1(zf.read(name)).hexdigest()
+    return files
+
+
+def remove_stale_files(game_dir: Path, new: dict) -> int:
+    """Quita lo que puso la versión anterior del modpack y la nueva ya no trae, y apunta lo de la nueva.
+    Lo que el jugador agregó o cambió no se toca: solo se borra un archivo si sigue idéntico a como llegó.
+    Sin lista anterior (instalada con un launcher viejo) no se borra nada."""
+    pack_list = game_dir / PACK_LIST
+    try:
+        old = dict(json.loads(pack_list.read_text(encoding="utf-8")))
+    except (OSError, ValueError, TypeError):
+        old = {}
+    root = game_dir.resolve()
+    keep = {(root / path).resolve() for path in new}       # Path compara sin mayúsculas en Windows
+    pending, removed = {}, 0
+    for path, sha1 in old.items():
+        target = (root / path).resolve()
+        if target in keep or root not in target.parents or target.relative_to(root).parts[0].lower() == "saves" \
+                or path in PLAYER_FILES:
+            continue
+        try:
+            if not target.is_file() or file_sha1(target) != sha1:
+                continue
+            target.unlink()
+            removed += 1
+        except OSError:
+            pending[path] = sha1                           # en uso: se intenta en la próxima actualización
+            continue
+        for folder in target.parents:                      # carpetas que quedaron vacías
+            if folder == root:
+                break
+            try:
+                folder.rmdir()
+            except OSError:
+                break
+    write_atomic(pack_list, json.dumps(pending | new, ensure_ascii=False))
+    return removed
+
 
 JAVA_RUNTIMES = ("java-runtime-delta", "java-runtime-gamma")     # Java 21 y Java 17 de Mojang
 
@@ -986,6 +1178,59 @@ class PillButton(QPushButton):
         p.setFont(self.font())
         p.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, self.text())
         p.end()
+
+
+class PlayButton(QPushButton):
+    """Botón principal. Al instalar se llena de izquierda a derecha: es también la barra de progreso."""
+
+    def __init__(self):
+        super().__init__("Jugar")
+        self.setObjectName("play")
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._shown = -1.0                                 # -1 = sin progreso
+        self._fill = QVariantAnimation(self, duration=300)
+        self._fill.valueChanged.connect(self._show)
+
+    def set_progress(self, value: float):
+        self._fill.stop()
+        if value < 0 or self._shown < 0:                   # empieza o termina: sin deslizar
+            self._show(value)
+        else:
+            self._fill.setStartValue(self._shown)
+            self._fill.setEndValue(value)
+            self._fill.start()
+
+    def _show(self, value: float):
+        self._shown = value
+        self.update()
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        if self._shown <= 0:
+            return
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        shape = QPainterPath()
+        shape.addRoundedRect(QRectF(self.rect()), 20, 20)
+        p.setClipRect(QRectF(0, 0, self.width() * self._shown, self.height()))
+        p.fillPath(shape, PillButton.accent)
+        p.setPen(PillButton.on_accent)
+        p.setFont(self.font())
+        p.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, self.text())
+        p.end()
+
+
+class Paragraph(QLabel):
+    """Texto de varias líneas con aire entre ellas: Monocraft las trae pegadas."""
+
+    def __init__(self, text: str):
+        super().__init__()
+        self.setTextFormat(Qt.TextFormat.RichText)
+        self.setWordWrap(True)
+        self.setText(text)
+
+    def setText(self, text: str):
+        super().setText(f"<p style='line-height:135%; margin:0'>{html.escape(text).replace(chr(10), '<br>')}</p>")
 
 
 def make_button(text: str, ghost: bool = False, name: str = "") -> QPushButton:
@@ -1095,8 +1340,7 @@ class MessageDialog(RoundedDialog):
         lay.setSpacing(12)
         head = QLabel(title)
         head.setObjectName("head")
-        body = QLabel(text)
-        body.setWordWrap(True)
+        body = Paragraph(text)
         body.setObjectName("muted")
         buttons = QHBoxLayout()
         buttons.addStretch()
@@ -1200,10 +1444,9 @@ class RamDialog(RoundedDialog):
         row.addWidget(self.slider, 1)
         row.addWidget(self.value_lbl)
 
-        hint = QLabel("Para la mayoría de modpacks, entre 4 y 6 GB va bien. "
-                      f"En este PC puedes usar hasta {top:g} GB.")
+        hint = Paragraph("Para la mayoría de modpacks, entre 4 y 6 GB va bien. "
+                         f"En este PC puedes usar hasta {top:g} GB.")
         hint.setObjectName("muted")
-        hint.setWordWrap(True)
 
         buttons = QHBoxLayout()
         cancel = make_button("Cancelar", ghost=True)
@@ -1254,7 +1497,7 @@ class UpdateDialog(RoundedDialog):
 
 
 class ThemeDialog(RoundedDialog):
-    """Personalización simple: paletas listas (neón, pastel y mate) y, si quieres, otro color."""
+    """Personalización en vivo: estilo, colores listos, barra de tonos y color según la instancia."""
 
     def __init__(self, main: "MainWindow"):
         super().__init__(main)
@@ -1262,34 +1505,40 @@ class ThemeDialog(RoundedDialog):
         self.setWindowTitle("Personalización")
         self.setModal(True)
         self.setMinimumWidth(500)
-        self.swatches: list = []
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(*self.pad(30, 28, 30, 24))
-        lay.setSpacing(10)
+        lay.setSpacing(16)
         head = QLabel("Personalización")
         head.setObjectName("head")
-        lay.addWidget(head)
 
-        for title, style, colors in PRESETS:
-            label = QLabel(title)
-            label.setObjectName("muted")
-            lay.addSpacing(6)
-            lay.addWidget(label)
-            row = QHBoxLayout()
-            row.setSpacing(12)
-            for name, hex_color in colors:
-                btn = QPushButton()
-                btn.setFixedSize(40, 40)
-                btn.setCursor(Qt.CursorShape.PointingHandCursor)
-                btn.setToolTip(name)
-                shade = make_palette(hex_color, style)["ACCENT"]
-                btn.setProperty("swatch", (hex_color, style, shade))
-                btn.clicked.connect(lambda _c=False, h=hex_color, st=style: self._pick(h, st))
-                self.swatches.append(btn)
-                row.addWidget(btn)
-            row.addStretch()
-            lay.addLayout(row)
+        styles = QHBoxLayout()
+        self.style_btns: dict[str, QPushButton] = {}
+        for title, style, _colors in PRESETS:
+            btn = make_button(title, ghost=True)
+            btn.setCheckable(True)
+            btn.clicked.connect(lambda _c=False, st=style: self._change(theme_style=st))
+            self.style_btns[style] = btn
+            styles.addWidget(btn)
+
+        self.swatches = QHBoxLayout()
+        self.swatches.setSpacing(12)
+
+        self.hue = QSlider(Qt.Orientation.Horizontal)
+        self.hue.setRange(0, 359)
+        self.hue.setAccessibleName("Tono")
+        stops = ", ".join(f"stop:{k / 6:.3f} hsl({k * 60 % 360}, 80%, 55%)" for k in range(7))
+        self.hue.setStyleSheet(
+            f"QSlider::groove:horizontal {{ height: 12px; border-radius: 6px;"
+            f" background: qlineargradient(x1:0, y1:0, x2:1, y2:0, {stops}); }}"
+            "QSlider::sub-page:horizontal { background: transparent; }"
+            "QSlider::handle:horizontal { margin: -5px 0; }")
+        self.hue.valueChanged.connect(
+            lambda h: self._change(theme=QColor.fromHsl(h, 190, 128).name(), theme_auto=False))
+
+        self.btn_auto = make_button("Color según la instancia", ghost=True)
+        self.btn_auto.setCheckable(True)
+        self.btn_auto.clicked.connect(lambda on: self._change(theme_auto=on))
 
         buttons = QHBoxLayout()
         other = make_button("Otro color…", ghost=True)
@@ -1299,28 +1548,52 @@ class ThemeDialog(RoundedDialog):
         buttons.addWidget(other)
         buttons.addStretch()
         buttons.addWidget(done)
-        lay.addSpacing(12)
+
+        lay.addWidget(head)
+        lay.addLayout(styles)
+        lay.addLayout(self.swatches)
+        lay.addWidget(self.hue)
+        lay.addWidget(self.btn_auto)
         lay.addLayout(buttons)
+        self._refresh()
+
+    def _change(self, **values):
+        self.main.cfg.update(values)          # se guarda al cerrar el diálogo
+        self.main.refresh_theme()
         self._refresh()
 
     def _refresh(self):
         cfg = self.main.cfg
-        for btn in self.swatches:
-            hex_color, style, shade = btn.property("swatch")
-            chosen = hex_color.lower() == cfg.get("theme", "").lower() and style == cfg.get("theme_style")
-            ring = "#ffffff" if chosen else "transparent"
-            btn.setStyleSheet(f"QPushButton {{ background-color: {shade}; border: 3px solid {ring};"
-                              f" border-radius: 20px; padding: 0; }}")
+        for style, btn in self.style_btns.items():
+            btn.setChecked(style == cfg["theme_style"])
+        self.btn_auto.setChecked(cfg["theme_auto"])
+        self.hue.blockSignals(True)           # solo se coloca, sin volver a cambiar el color
+        self.hue.setValue(max(0, QColor(cfg["theme"]).hslHue()))
+        self.hue.blockSignals(False)
 
-    def _pick(self, hex_color: str, style: str):
-        self.main.set_theme(hex_color, style)
-        self._refresh()
+        while self.swatches.count():
+            item = self.swatches.takeAt(0)
+            if item.widget():
+                item.widget().hide()
+                item.widget().deleteLater()
+        for name, hex_color in next((c for _t, st, c in PRESETS if st == cfg["theme_style"]), PRESETS[0][2]):
+            btn = QPushButton()
+            btn.setFixedSize(40, 40)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.setToolTip(name)
+            btn.setAccessibleName(name)
+            chosen = not cfg["theme_auto"] and hex_color.lower() == cfg["theme"].lower()
+            btn.setStyleSheet(f"QPushButton {{ background-color: {make_palette(hex_color, cfg['theme_style'])['ACCENT']};"
+                              f" border: 3px solid {'#ffffff' if chosen else 'transparent'};"
+                              " border-radius: 20px; padding: 0; }")
+            btn.clicked.connect(lambda _c=False, h=hex_color: self._change(theme=h, theme_auto=False))
+            self.swatches.addWidget(btn)
+        self.swatches.addStretch()
 
     def _other(self):
-        color = QColorDialog.getColor(QColor(self.main.cfg.get("theme", DEFAULT_THEME)), self, "Elige un color")
+        color = QColorDialog.getColor(QColor(self.main.cfg["theme"]), self, "Elige un color")
         if color.isValid():
-            self.main.set_theme(color.name(), "vivid")
-            self._refresh()
+            self._change(theme=color.name(), theme_style="vivid", theme_auto=False)
 
 
 def _list_widget(icon_w: int, icon_h: int, cell_w: int, cell_h: int) -> QListWidget:
@@ -1357,9 +1630,8 @@ class CapeDialog(RoundedDialog):
         lay.setSpacing(10)
         head = QLabel("Capas")
         head.setObjectName("head")
-        self.lbl = QLabel("Cargando tus capas…")
+        self.lbl = Paragraph("Cargando tus capas…")
         self.lbl.setObjectName("muted")
-        self.lbl.setWordWrap(True)
         self.grid = _list_widget(64, 104, 118, 168)
         self.grid.hide()
 
@@ -1419,28 +1691,39 @@ class CapeDialog(RoundedDialog):
         self.grid.clear()
         none = QListWidgetItem("Sin capa")
         none.setData(Qt.ItemDataRole.UserRole, "")
-        none.setIcon(QIcon(silhouette_pixmap(64)))
         self.grid.addItem(none)
+        self.pixmaps = {}                     # {id: imagen de la capa}
         active_item = none
         for cape in capes:
             cid = str(cape.get("id", ""))
             name = str(cape.get("alias") or "Capa")
-            active = str(cape.get("state", "")).upper() == "ACTIVE"
-            item = QListWidgetItem(("✓ " if active else "") + name)
+            item = QListWidgetItem(name)
             item.setData(Qt.ItemDataRole.UserRole, cid)
             pix = cape_pixmap(paths.get(cid, ""), 104) if cid in paths else None
             if pix:
+                self.pixmaps[cid] = pix
                 item.setIcon(QIcon(pix))
             self.grid.addItem(item)
-            if active:
+            if str(cape.get("state", "")).upper() == "ACTIVE":
                 active_item = item
         self.grid.setCurrentItem(active_item)
+        self._mark_worn(active_item)
         self.btn_apply.setEnabled(True)
+
+    def _mark_worn(self, worn: QListWidgetItem):
+        """Pone el ✓ en la capa que se lleva puesta y la enseña tachada en «Sin capa»."""
+        for i in range(self.grid.count()):
+            item = self.grid.item(i)
+            item.setSizeHint(QSize(112, 162))      # fijo: al cambiar el texto, Qt cortaba los nombres largos
+            item.setText(("✓ " if item is worn else "") + item.text().removeprefix("✓ "))
+        pix = self.pixmaps.get(worn.data(Qt.ItemDataRole.UserRole))
+        self.grid.item(0).setIcon(QIcon(no_cape_pixmap(104, pix)))
 
     def _apply(self):
         item = self.grid.currentItem()
         if item is None:
             return
+        self.applying = item
         self.btn_apply.setEnabled(False)
         self.lbl.setText("Aplicando…")
         threading.Thread(target=self._apply_worker, args=(item.data(Qt.ItemDataRole.UserRole),),
@@ -1462,7 +1745,8 @@ class CapeDialog(RoundedDialog):
         if error:
             self.lbl.setText(f"No se pudo cambiar la capa.\n{error}")
         else:
-            self.lbl.setText("Capa actualizada. Se verá la próxima vez que entres al juego.")
+            self._mark_worn(self.applying)
+            self.lbl.setText("Listo. La verás al entrar al juego.")
 
 
 class SkinNameDialog(RoundedDialog):
@@ -1481,7 +1765,7 @@ class SkinNameDialog(RoundedDialog):
         head = QLabel("Nueva skin")
         head.setObjectName("head")
         self.ed = QLineEdit()
-        self.ed.setPlaceholderText(f"Nombre (si lo dejas vacío: {self._default})")
+        self.ed.setPlaceholderText("Nombre (opcional)")
         self.ed.setMaxLength(24)
 
         self.rb_classic = make_button("Clásico", ghost=True)
@@ -1669,10 +1953,9 @@ class AccountDialog(RoundedDialog):
         head.setObjectName("head")
         self.lbl_acc = QLabel()
         self.lbl_acc.setObjectName("muted")
-        self.note = QLabel("Para jugar necesitas una cuenta de Microsoft que tenga Minecraft Java Edition. "
-                           "El inicio de sesión se hace en la página oficial de Microsoft.")
+        self.note = Paragraph("Para jugar necesitas una cuenta de Microsoft que tenga Minecraft Java Edition. "
+                              "El inicio de sesión se hace en la página oficial de Microsoft.")
         self.note.setObjectName("muted")
-        self.note.setWordWrap(True)
 
         self.btn_login = make_button("Iniciar sesión con Microsoft", ghost=True)
         self.btn_logout = make_button("Cerrar sesión", ghost=True)
@@ -1805,6 +2088,8 @@ class MainWindow(Background):
         self.ids: list[str] = []              # instancias en el orden de la columna
         self.current: str | None = None       # instancia seleccionada
         self.installing: str | None = None    # instancia que se está descargando
+        self.playing = False                  # Minecraft está abierto
+        self.art_key: tuple | None = None     # logo que se ve ahora en el fondo
         self.login_waiting = False            # esperando a que se inicie sesión en el navegador
         self.login_cancel = threading.Event()
         self.account_lock = threading.Lock()  # solo una renovación de sesión a la vez
@@ -1921,12 +2206,20 @@ class MainWindow(Background):
         body.addWidget(column)
 
         right = QVBoxLayout()
+        right.setSpacing(8)
+        right.setContentsMargins(10, 14, 0, 0)
+        self.lbl_name, self.lbl_meta = QLabel(), QLabel()
+        for lbl, style in ((self.lbl_name, "instname"), (self.lbl_meta, "muted")):
+            lbl.setObjectName(style)
+            lbl.setTextFormat(Qt.TextFormat.PlainText)
+            lbl.setWordWrap(True)
+            right.addWidget(lbl)
         right.addStretch(1)
         bottom = QHBoxLayout()
         bottom.setSpacing(14)
 
-        self.btn_play = make_button("Jugar", name="play")
-        self.btn_play.setMinimumWidth(170)         # mismo ancho con «Instalar», «Jugar» o el %: así no se mueve
+        self.btn_play = PlayButton()
+        self.btn_play.setMinimumWidth(180)         # mismo ancho con «Instalar», «Jugar» o el %: así no se mueve
         self.btn_play.clicked.connect(self._play)
 
         self.btn_avatar = make_button("", name="avatar")
@@ -1934,7 +2227,20 @@ class MainWindow(Background):
         self.btn_avatar.setIconSize(QSize(60, 60))
         self.btn_avatar.clicked.connect(self._open_account)
 
-        bottom.addStretch(1)
+        # qué está haciendo, a la izquierda del botón: el paso en grande y el archivo debajo
+        self.lbl_status, self.lbl_detail = QLabel(), QLabel()
+        doing = QVBoxLayout()
+        doing.setSpacing(8)
+        doing.addStretch(1)
+        for lbl, style in ((self.lbl_status, "step"), (self.lbl_detail, "muted")):
+            lbl.setObjectName(style)
+            lbl.setTextFormat(Qt.TextFormat.PlainText)
+            lbl.setAlignment(Qt.AlignmentFlag.AlignRight)
+            lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)    # un texto largo no empuja nada
+            doing.addWidget(lbl)
+        doing.addStretch(1)
+
+        bottom.addLayout(doing, 1)
         bottom.addWidget(self.btn_play, 0, Qt.AlignmentFlag.AlignVCenter)
         bottom.addWidget(self.btn_avatar, 0, Qt.AlignmentFlag.AlignVCenter)
         right.addLayout(bottom)
@@ -1975,6 +2281,10 @@ class MainWindow(Background):
     # ---------------------------------------------------------- señales / estado
     def _on_status(self, text: str):
         self.bus.log.emit(f"[{LAUNCHER_NAME}] {text}")
+        step, detail = friendly_status(text)
+        if step and self.busy:
+            for lbl, shown in ((self.lbl_status, step), (self.lbl_detail, detail)):
+                lbl.setText(lbl.fontMetrics().elidedText(shown, Qt.TextElideMode.ElideMiddle, lbl.width() - 6))
 
     def _store_log(self, line: str):
         self.log_lines.append(line)
@@ -1994,6 +2304,9 @@ class MainWindow(Background):
         self.busy = busy
         for w in (self.btn_play, self.act_refresh, self.act_uninstall):
             w.setEnabled(not busy)
+        if not busy or self.playing:
+            self.lbl_status.clear()
+            self.lbl_detail.clear()
         self._update_play_label()
 
     def _make_callback(self) -> dict:
@@ -2031,6 +2344,7 @@ class MainWindow(Background):
         tile = self.tiles.get(iid) if iid else None
         if tile is not None:
             tile.set_progress(value / 100 if value >= 0 else self._base_progress(iid))
+        self.btn_play.set_progress(value / 100 if 0 <= value < 100 else -1.0)
         if value < 0 or value >= 100:
             self.installing = None
             self._update_play_label()
@@ -2050,23 +2364,21 @@ class MainWindow(Background):
         RoundedDialog.edge = QColor(*pal["li_rgb"], 80)
         for tile in getattr(self, "tiles", {}).values():
             tile.update()
-        self.bg_bottom = pal["bg_bottom"]
-        self.bg_glow = pal["bg_glow"]
+        self.set_colors(pal["bg_bottom"], pal["bg_glow"])
         self.title_glow.setColor(QColor(*pal["title_glow"], 210))
         self.lbl_title.setText(f'<span style="font-size:36px;">{BRAND_NAME}</span>')
         QApplication.instance().setStyleSheet(build_qss(pal))
         self.update()
 
-    def set_theme(self, hex_color: str, style: str):
-        """Aplica y guarda el tema elegido."""
-        self.cfg["theme"] = QColor(hex_color).name()
-        self.cfg["theme_style"] = style
-        save_config(self.cfg)
-        self.apply_theme(self.cfg["theme"], style)
+    def refresh_theme(self):
+        """Aplica el tema guardado; en automático, el color sale del logo de la instancia elegida."""
+        auto = logo_color(icon_path(self.current)) if self.cfg["theme_auto"] and self.current else ""
+        self.apply_theme(auto or self.cfg["theme"], self.cfg["theme_style"])
 
     def _open_theme(self):
         dlg = ThemeDialog(self)
         dlg.exec()
+        save_config(self.cfg)
         dlg.deleteLater()
 
     # ------------------------------------------------------------ avatar
@@ -2371,7 +2683,6 @@ class MainWindow(Background):
         pix = QPixmap(str(path)) if path.exists() else QPixmap()
         if not pix.isNull():
             tile.setIcon(QIcon(rounded_pixmap(pix, 60, 16)))
-            tile.setIconSize(QSize(60, 60))
         else:
             tile.setText(entry["name"][:1].upper() or "?")     # sin logo: inicial de la instancia
         tile.clicked.connect(lambda _checked=False, i=iid: self._select(i))
@@ -2413,13 +2724,41 @@ class MainWindow(Background):
         for iid, tile in self.tiles.items():
             tile.setChecked(iid == self.current)
         self._update_play_label()
+        self._update_panel()
+
+    def _update_panel(self):
+        """Nombre y estado de la instancia elegida, y su logo en el fondo."""
+        entry = self.catalog.get(self.current, {})
+        meta = []
+        if entry:
+            if self.cfg["installed"].get(self.current) is None:
+                meta.append("Sin instalar")
+            elif self._needs_install(self.current):
+                meta.append("Actualización disponible")
+            if self.current in self.cfg["last_played"]:
+                meta.append(last_played_text(self.cfg["last_played"][self.current], date.today()))
+        self.lbl_name.setText(entry.get("name", ""))
+        self.lbl_meta.setText("  ·  ".join(meta))
+
+        path = icon_path(self.current) if self.current else None
+        key = (self.current, bool(path and path.exists()))
+        if key != self.art_key:
+            self.art_key = key
+            self.set_art(blurred_pixmap(path) if key[1] else QPixmap())
+            if self.cfg["theme_auto"]:
+                self.refresh_theme()
 
     def _update_play_label(self):
-        """El botón dice «Instalar» si la instancia elegida aún no está instalada."""
+        """El botón dice lo que va a pasar al pulsarlo: «Instalar», «Actualizar» o «Jugar»."""
         if self.installing:
             return                             # mientras instala muestra el porcentaje
-        missing = bool(self.current) and self.cfg["installed"].get(self.current) is None
-        self.btn_play.setText("Instalar" if missing else "Jugar")
+        if self.playing:
+            self.btn_play.setText("Jugando…")
+            return
+        if not self.current or not self._needs_install(self.current):
+            self.btn_play.setText("Jugar")
+        else:
+            self.btn_play.setText("Actualizar" if self.current in self.cfg["installed"] else "Instalar")
 
     def _select(self, iid: str):
         if not self.busy:
@@ -2440,8 +2779,8 @@ class MainWindow(Background):
             return
         game_dir = (INSTANCES_DIR / iid).resolve()
         if INSTANCES_DIR.resolve() in game_dir.parents:   # solo borra dentro de instances/
-            for name in ("mods", "mods.anterior"):        # lo demás es del jugador: mundos, ajustes, capturas…
-                shutil.rmtree(game_dir / name, ignore_errors=True)
+            for sub in ("mods", "mods.anterior"):         # lo demás es del jugador: mundos, ajustes, capturas…
+                shutil.rmtree(game_dir / sub, ignore_errors=True)
         del self.cfg["installed"][iid]
         save_config(self.cfg)
         self._rebuild_catalog(select=iid)
@@ -2527,6 +2866,7 @@ class MainWindow(Background):
             launch_version = mll.mrpack.get_mrpack_launch_version(str(tmp))
             if not (MC_DIR / "versions" / launch_version / f"{launch_version}.json").exists():
                 raise RuntimeError("Minecraft o su cargador de mods no se instaló completo. Vuelve a intentarlo.")
+            pack_files = modpack_files(tmp)
             shutil.rmtree(old_mods, ignore_errors=True)
         except Exception:
             self.bus.percent.emit(-1)           # quita el gris del cuadrado
@@ -2540,6 +2880,13 @@ class MainWindow(Background):
             for name, content in saved.items():
                 (game_dir / name).write_bytes(content)
             tmp.unlink(missing_ok=True)
+
+        try:
+            removed = remove_stale_files(game_dir, pack_files)
+            if removed:
+                self.bus.log.emit(f"[{LAUNCHER_NAME}] {removed} archivo(s) que el modpack ya no trae, quitados")
+        except OSError as e:                    # la instancia ya quedó bien: esto no la estropea
+            self.bus.log.emit(f"[{LAUNCHER_NAME}] No se pudieron quitar archivos viejos ({type(e).__name__})")
 
         record = {
             "name": entry["name"],
@@ -2585,6 +2932,10 @@ class MainWindow(Background):
             proc = subprocess.Popen(
                 cmd, cwd=str(game_dir), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                 text=True, encoding="utf-8", errors="replace", bufsize=1, creationflags=no_window)
+            self.cfg["last_played"][iid] = time.time()
+            save_config(self.cfg)
+            self.playing = True
+            bus.busy.emit(True)                      # el botón pasa a «Jugando…»
             with open(LOGS_DIR / "latest.log", "w", encoding="utf-8") as fh:
                 for line in proc.stdout:
                     line = line.rstrip("\r\n")
@@ -2599,7 +2950,9 @@ class MainWindow(Background):
         except Exception as e:
             bus.error.emit("Error al iniciar", explain(e))
         finally:
+            self.playing = False
             bus.busy.emit(False)
+            bus.catalog.emit(iid)                    # actualiza «Jugaste hoy»
 
 
 def run_pending_update() -> bool:
@@ -2694,9 +3047,7 @@ def main():
     migrate_legacy_dir()
     app = QApplication(sys.argv)
     app.setApplicationName(LAUNCHER_NAME)
-    family = load_fonts()
-    if family:
-        app.setFont(QFont(family, 11))
+    load_fonts()
     APP_DIR.mkdir(parents=True, exist_ok=True)
     lock = QLockFile(str(APP_DIR / "launcher.lock"))      # dos launchers a la vez se pisarían los archivos
     lock.setStaleLockTime(0)
