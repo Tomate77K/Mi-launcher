@@ -111,7 +111,53 @@ def test_update_removes_only_stale_files():
         assert launcher.remove_stale_files(game, {}) == 0
 
 
+def test_update_backs_up_worlds():
+    with tempfile.TemporaryDirectory() as d:
+        game = Path(d) / "instances" / "pack"
+        level = game / "saves" / "mundo" / "level.dat"
+        level.parent.mkdir(parents=True)
+        (game / "mods").mkdir()
+        (game / "mods" / "a.jar").write_text("v1")
+        level.write_text("mundo")
+        win = MagicMock(cfg={"installed": {}})
+        entry = {"id": "pack", "name": "Pack", "version": "2", "mrpack_url": "https://x/p.mrpack"}
+        with (patch.multiple(launcher, INSTANCES_DIR=Path(d) / "instances", MC_DIR=Path(d) / "mc", DOWNLOADS_DIR=Path(d) / "dl"),
+              patch.object(launcher, "download_file"), patch.object(launcher, "fetch_mods", side_effect=OSError) as mods):
+            try:
+                launcher.MainWindow._install(win, entry)
+            except OSError:
+                pass
+            copies = list((game / launcher.WORLD_COPIES).glob("*/mundo/level.dat"))
+            assert [c.read_text() for c in copies] == ["mundo"]
+            # Si la copia no se puede hacer, la actualización se para sin tocar nada
+            mods.reset_mock()
+            with patch.object(launcher.shutil, "copytree", side_effect=launcher.shutil.Error([])):
+                try:
+                    launcher.MainWindow._install(win, entry)
+                    raise AssertionError("debía parar")
+                except RuntimeError as e:
+                    assert "mundos" in str(e)
+            mods.assert_not_called()
+        assert (game / "mods" / "a.jar").read_text() == "v1" and level.read_text() == "mundo"
+
+
+def test_keeps_last_three_copies():
+    with tempfile.TemporaryDirectory() as d:
+        game = Path(d)
+        launcher.backup_worlds(game)                                   # sin mundos no hace nada
+        (game / "saves").mkdir()
+        launcher.backup_worlds(game)
+        assert not (game / launcher.WORLD_COPIES).exists()
+        (game / "saves" / "mundo").mkdir()
+        for day in range(1, 6):
+            with patch.object(launcher.time, "strftime", return_value=f"2026-12-0{day} 10.00.00"):
+                launcher.backup_worlds(game)
+        assert [p.name[:10] for p in sorted((game / launcher.WORLD_COPIES).iterdir())] == ["2026-12-03", "2026-12-04", "2026-12-05"]
+
+
 if __name__ == "__main__":
+    test_update_backs_up_worlds()
+    test_keeps_last_three_copies()
     test_update_removes_only_stale_files()
     test_play_label()
     test_status_texts()

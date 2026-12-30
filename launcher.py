@@ -68,7 +68,7 @@ requests.Session.request = _request_with_timeout
 
 BRAND_NAME = "TOMATE77K"
 LAUNCHER_NAME = BRAND_NAME
-LAUNCHER_VERSION = "1.17"
+LAUNCHER_VERSION = "1.18"
 
 # Actualizaciones del propio launcher: un archivo latest.json en el repositorio (ver README).
 UPDATE_URL = "https://raw.githubusercontent.com/Tomate77K/Mi-launcher/main/latest.json"
@@ -1081,6 +1081,28 @@ def remove_stale_files(game_dir: Path, new: dict) -> int:
                 break
     write_atomic(pack_list, json.dumps(pending | new, ensure_ascii=False))
     return removed
+
+
+WORLD_COPIES = "copias de mundos"           # en la carpeta de la instancia: una carpeta por fecha
+
+
+def backup_worlds(game_dir: Path) -> None:
+    """Copia los mundos antes de actualizar, por si un mod nuevo los daña. Se guardan las 3 últimas copias.
+    Para recuperar un mundo se arrastra su carpeta de vuelta a «saves»."""
+    saves, copies = game_dir / "saves", game_dir / WORLD_COPIES
+    if not saves.is_dir() or not any(saves.iterdir()):
+        return
+    part = copies / "incompleta"                # solo recibe su fecha cuando la copia está entera
+    try:
+        shutil.rmtree(part, ignore_errors=True)
+        shutil.copytree(saves, part)
+        part.rename(copies / time.strftime("%Y-%m-%d %H.%M.%S"))
+    except OSError as e:
+        shutil.rmtree(part, ignore_errors=True)
+        raise RuntimeError("No se pudo guardar una copia de tus mundos, así que no se actualizó nada. "
+                           "Cierra Minecraft si está abierto y revisa que quede espacio en el disco.") from e
+    for old in sorted(copies.glob("20??-??-?? ??.??.??"))[:-3]:
+        shutil.rmtree(old, ignore_errors=True)
 
 
 JAVA_RUNTIMES = ("java-runtime-delta", "java-runtime-gamma")     # Java 21 y Java 17 de Mojang
@@ -2871,6 +2893,8 @@ class MainWindow(Background):
             download_file(entry["mrpack_url"], tmp, cb, entry.get("sha256", ""))
 
             if is_update:
+                cb["setStatus"]("Guardando una copia de tus mundos…")
+                backup_worlds(game_dir)
                 # Se reemplazan los mods; mundos, controles y opciones del jugador se conservan.
                 # Los mods anteriores se apartan: si algo falla, vuelven a su sitio.
                 saved = {n: (game_dir / n).read_bytes() for n in PLAYER_FILES if (game_dir / n).is_file()}
