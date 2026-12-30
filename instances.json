@@ -3,9 +3,9 @@
     {
       "id": "tincho-server",
       "name": "Tincho Server",
-      "version": "4.1.1",
-      "mrpack_url": "https://raw.githubusercontent.com/Tomate77K/Mi-launcher/main/modpacks/Tincho-Server-4.1.1.mrpack",
-      "sha256": "13ea0c4c035b805a6d5386fe27c92ac76e6ef387e9ed05695f33aeeb62f40d7e",
+      "version": "4.2.0",
+      "mrpack_url": "https://raw.githubusercontent.com/Tomate77K/Mi-launcher/main/modpacks/Tincho-Server-4.2.0.mrpack",
+      "sha256": "874fd6824506fd2611be48a8c85986792f9a6160b948c3c8f9b0ed57c7b7cc21",
       "ram_mb": 3072,
       "icon_url": "https://raw.githubusercontent.com/Tomate77K/Mi-launcher/main/icons/tincho.png"
     }
