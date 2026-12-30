@@ -1,5 +1,6 @@
 """Comprobaciones rápidas del launcher. Ni una instalación fallida ni desinstalar deben borrar los mundos. Uso: python test_launcher.py"""
 import json
+import os
 import tempfile
 import zipfile
 from datetime import date, datetime
@@ -69,6 +70,27 @@ def test_last_played():
     for today, text in ((date(2026, 12, 29), "Jugaste hoy"), (date(2026, 12, 30), "Jugaste ayer"),
                         (date(2027, 1, 3), "Jugaste hace 5 días"), (date(2027, 3, 1), "Jugaste el 29/12/2026")):
         assert launcher.last_played_text(night, today) == text
+
+
+def test_playtime():
+    for seconds, text in ((59, ""), (60, "1 min de juego"), (3599, "59 min de juego"), (45296, "12 h 34 min de juego")):
+        assert launcher.playtime_text(seconds) == text
+
+    with tempfile.TemporaryDirectory() as d, patch.object(launcher, "INSTANCES_DIR", Path(d)):
+        cfg = {"playtime": {"pack": 100}, "last_played": {"pack": 1000, "otra": 5}, "open_session": "pack"}
+        assert launcher.played_seconds(cfg, "pack") == 100             # sin registro de Minecraft no se inventa nada
+        log = Path(d) / "pack" / "logs" / "latest.log"
+        log.parent.mkdir(parents=True)
+        log.write_text("Stopping!")
+        os.utime(log, (1600, 1600))                                    # el launcher se cerró; Minecraft siguió hasta 1600
+        assert launcher.played_seconds(cfg, "pack") == 700
+        assert launcher.played_seconds(cfg, "otra") == 0
+        launcher.close_session(cfg)
+        launcher.close_session(cfg)                                    # la misma partida no se suma dos veces
+        assert (cfg["playtime"], cfg["open_session"]) == ({"pack": 700}, None)
+        cfg["open_session"] = "pack"
+        launcher.close_session(cfg, 900)                               # reloj del PC atrasado: nunca resta
+        assert cfg["playtime"] == {"pack": 700}
 
 
 def test_play_label():
@@ -162,6 +184,7 @@ if __name__ == "__main__":
     test_play_label()
     test_status_texts()
     test_last_played()
+    test_playtime()
     test_uninstall_keeps_worlds()
     test_keeps_existing_worlds()
     test_cleans_new_folder()

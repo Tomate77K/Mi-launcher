@@ -68,7 +68,7 @@ requests.Session.request = _request_with_timeout
 
 BRAND_NAME = "TOMATE77K"
 LAUNCHER_NAME = BRAND_NAME
-LAUNCHER_VERSION = "1.18"
+LAUNCHER_VERSION = "1.19"
 
 # Actualizaciones del propio launcher: un archivo latest.json en el repositorio (ver README).
 UPDATE_URL = "https://raw.githubusercontent.com/Tomate77K/Mi-launcher/main/latest.json"
@@ -109,6 +109,8 @@ DEFAULT_CONFIG = {
     "installed": {},            # id -> datos de la instancia instalada
     "ram": {},                  # id -> RAM elegida por el usuario (en MB)
     "last_played": {},          # id -> momento de la última partida
+    "playtime": {},             # id -> segundos jugados en total
+    "open_session": None,       # id de la partida que aún no se sumó a playtime
     "last_instance": None,
     "account": None,
     "theme": "#8b2fe0",         # color principal elegido en Personalización
@@ -597,7 +599,7 @@ def load_config() -> dict:
             except OSError:
                 pass
     cfg = {**copy.deepcopy(DEFAULT_CONFIG), **loaded}
-    for key in ("installed", "ram", "last_played"):
+    for key in ("installed", "ram", "last_played", "playtime"):
         if not isinstance(cfg[key], dict):
             cfg[key] = {}
     for old in ("mode", "username", "shortcut_asked", "client_id"):      # opciones de versiones anteriores
@@ -724,6 +726,35 @@ def last_played_text(when: float, today: date) -> str:
     if days == 1:
         return "Jugaste ayer"
     return f"Jugaste hace {days} días" if days < 30 else f"Jugaste el {day:%d/%m/%Y}"
+
+
+def played_seconds(cfg: dict, iid: str, end: float | None = None) -> float:
+    """Total jugado, con la partida sin sumar. Sin `end` (el launcher se cerró antes que Minecraft),
+    la partida acaba en lo último que Minecraft escribió en su registro."""
+    total = cfg["playtime"].get(iid, 0)
+    start = cfg["last_played"].get(iid)
+    if start and cfg["open_session"] == iid:
+        if end is None:
+            try:
+                end = (INSTANCES_DIR / iid / "logs" / "latest.log").stat().st_mtime
+            except OSError:
+                end = start
+        total += max(0, end - start)
+    return total
+
+
+def close_session(cfg: dict, end: float | None = None) -> None:
+    iid = cfg["open_session"]
+    if iid:
+        cfg["playtime"][iid] = played_seconds(cfg, iid, end)
+        cfg["open_session"] = None
+
+
+def playtime_text(seconds: float) -> str:
+    hours, minutes = divmod(int(seconds) // 60, 60)
+    if hours:
+        return f"{hours} h {minutes} min de juego"
+    return f"{minutes} min de juego" if minutes else ""
 
 
 def slugify(name: str) -> str:
@@ -2784,6 +2815,9 @@ class MainWindow(Background):
                 meta.append("Actualización disponible")
             if self.current in self.cfg["last_played"]:
                 meta.append(last_played_text(self.cfg["last_played"][self.current], date.today()))
+            played = playtime_text(played_seconds(self.cfg, self.current))
+            if played:
+                meta.append(played)
         self.lbl_name.setText(entry.get("name", ""))
         self.lbl_meta.setText("  ·  ".join(meta))
 
@@ -2856,6 +2890,7 @@ class MainWindow(Background):
             self._open_account()
             return
         self.cfg["last_instance"] = iid
+        close_session(self.cfg)              # antes de instalar o abrir: los dos pueden cambiar el registro de Minecraft
         save_config(self.cfg)
         self.bus.busy.emit(True)
         worker = self._install_worker if self.cfg["installed"].get(iid) is None else self._launch_worker
@@ -2982,6 +3017,7 @@ class MainWindow(Background):
                 cmd, cwd=str(game_dir), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                 text=True, encoding="utf-8", errors="replace", bufsize=1, creationflags=no_window)
             self.cfg["last_played"][iid] = time.time()
+            self.cfg["open_session"] = iid
             save_config(self.cfg)
             self.playing = True
             bus.busy.emit(True)                      # el botón pasa a «Jugando…»
@@ -2991,6 +3027,8 @@ class MainWindow(Background):
                     fh.write(line + "\n")
                     bus.log.emit(line)
             code = proc.wait()
+            close_session(self.cfg, time.time())
+            save_config(self.cfg)
             bus.status.emit(f"Minecraft se cerró (código {code})")
             if code != 0:
                 bus.error.emit("Minecraft se cerró con un error",
